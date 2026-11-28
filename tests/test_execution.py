@@ -262,6 +262,26 @@ def test_live_orders_are_disabled_by_default(monkeypatch):
         live.place_order(_intent(), 100.0, 1000000.0, [], [])
 
 
+def test_env_flag_alone_never_authorizes_live_orders(monkeypatch):
+    """The environment flag enables the flow but not order placement."""
+    monkeypatch.setenv('NEXORA_LIVE_TRADING_ENABLED', '1')
+    manager = ModeManager(live_enabled=True)
+    manager.switch(TradingMode.LIVE, confirmed=True)
+    live = LiveExecutor(manager, None, BrokerName.ZERODHA, 'TESTACC001')
+
+    assert live.environment_allows_live() is True
+    assert live.enabled is False
+    with pytest.raises(LiveDisabledError, match='activation'):
+        live.place_order(_intent(), 100.0, 1000000.0, [], [])
+
+    # Even with activation confirmed, all hard gates must pass together.
+    with pytest.raises(Exception, match='required'):
+        manager.activate_live(
+            confirmed=True, broker_connected=False,
+            market_data_ok=True, risk_configured=True)
+    assert manager.live_activated is False
+
+
 def test_live_pre_trade_checks_validate_risk_and_session(monkeypatch, fake_adapter):
     live = LiveExecutor(
         _live_manager(monkeypatch), _dummy_connections(fake_adapter),
