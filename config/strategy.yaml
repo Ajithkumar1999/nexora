@@ -45,6 +45,11 @@ enable_volume_filter: true
 volume_lookback: 10
 vwap_period: 20
 
+# Daily context (higher-timeframe reference only, never used for 5m entries)
+daily_ema_fast: 20
+daily_ema_slow: 50
+daily_atr_period: 14
+
 # AI configuration
 ai_enabled: true
 llm_provider: "openai"

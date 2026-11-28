@@ -102,6 +102,7 @@ except ImportError as e:
 
 try:
     from dashboard.broker_ui import (
+        _load_yaml as load_yaml_config,
         broker_connections_page,
         init_platform_state,
         live_risk_page,
@@ -123,7 +124,9 @@ logging.basicConfig(level=logging.INFO)
 # rerun, so it always points at the active session's state.
 st_session = st.session_state
 
-DEMO_DATA_PATH = Path(__file__).resolve().parents[1] / 'datasets' / 'nifty_demo_5m.csv'
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DEMO_DATA_PATH = PROJECT_ROOT / 'datasets' / 'nifty_demo_5m.csv'
+LOCAL_DAILY_PATH = PROJECT_ROOT / 'NIFTY 50-28-11-2025-to-28-11-2026.csv'
 
 # Page configuration
 PAGES = {
@@ -150,6 +153,12 @@ if 'capital' not in st.session_state:
     st.session_state.capital = 100000.0
 if 'selected_period' not in st.session_state:
     st.session_state.selected_period = '1Y'
+if 'daily_context_data' not in st.session_state:
+    st.session_state.daily_context_data = None
+if 'daily_context_loaded' not in st.session_state:
+    st.session_state.daily_context_loaded = False
+if 'daily_context_source' not in st.session_state:
+    st.session_state.daily_context_source = ''
 
 
 def main():
@@ -180,7 +189,18 @@ def main():
             load_real_data(st.session_state)
         else:
             load_demo_data(st.session_state)
-        
+
+        # The local daily CSV is additive context, never a substitute for 5m data.
+        use_daily_context = st.checkbox(
+            "Use local daily CSV as context",
+            value=bool(st.session_state.get('daily_context_loaded')),
+            help='Daily OHLC from the project CSV. Context only, not 5m data.',
+        )
+        if use_daily_context:
+            load_local_daily_context(st.session_state)
+        else:
+            clear_local_daily_context(st.session_state)
+
         # Strategy settings
         st.subheader("Strategy Settings")
         selected_setup = st.multiselect(
@@ -245,6 +265,7 @@ def main():
 
     if page == "Overview":
         overview_page()
+        render_daily_context_panel()
         st.divider()
         live_view_page(capital)
     elif page == "Backtest":
@@ -323,8 +344,8 @@ def load_real_data(st_session):
                 else:
                     st.error(f"Data quality issue: {message}")
                     # Try demo data fallback
-                    if os.path.exists("datasets/nifty_demo_5m.csv"):
-                        demo_data = pd.read_csv("datasets/nifty_demo_5m.csv", parse_dates=['timestamp'])
+                    if DEMO_DATA_PATH.exists():
+                        demo_data = pd.read_csv(DEMO_DATA_PATH, parse_dates=['timestamp'])
                         demo_data.set_index('timestamp', inplace=True)
                         demo_data.columns = [col.lower() for col in demo_data.columns]
                         st_session.current_data = demo_data
@@ -333,9 +354,8 @@ def load_real_data(st_session):
             else:
                 st.error("No data fetched from yfinance")
                 # Fallback to demo
-                demo_path = "datasets/nifty_demo_5m.csv"
-                if os.path.exists(demo_path):
-                    demo_data = pd.read_csv(demo_path, parse_dates=['timestamp'])
+                if DEMO_DATA_PATH.exists():
+                    demo_data = pd.read_csv(DEMO_DATA_PATH, parse_dates=['timestamp'])
                     demo_data.set_index('timestamp', inplace=True)
                     demo_data.columns = [col.lower() for col in demo_data.columns]
                     st_session.current_data = demo_data
@@ -345,14 +365,155 @@ def load_real_data(st_session):
         except Exception as e:
             st.error(f"Error fetching data: {e}")
             # Fallback to demo
-            demo_path = "datasets/nifty_demo_5m.csv"
-            if os.path.exists(demo_path):
-                demo_data = pd.read_csv(demo_path, parse_dates=['timestamp'])
+            if DEMO_DATA_PATH.exists():
+                demo_data = pd.read_csv(DEMO_DATA_PATH, parse_dates=['timestamp'])
                 demo_data.set_index('timestamp', inplace=True)
                 demo_data.columns = [col.lower() for col in demo_data.columns]
                 st_session.current_data = demo_data
                 st_session.data_loaded = True
                 st.warning(f"Fallback to demo data: {e}")
+
+
+def parse_local_daily_csv(path=LOCAL_DAILY_PATH):
+    """Parse a user-supplied daily NIFTY CSV into tz-aware OHLCV data.
+
+    This is daily data only. It is deliberately kept out of ``current_data``
+    because the intraday engine requires real 5-minute candles.
+    """
+    frame = pd.read_csv(path)
+    if frame.empty:
+        raise ValueError('Daily CSV is empty')
+
+    frame.columns = [str(col).strip() for col in frame.columns]
+    rename = {}
+    for col in frame.columns:
+        if col == 'Date':
+            rename[col] = 'timestamp'
+        elif col == 'Open':
+            rename[col] = 'open'
+        elif col == 'High':
+            rename[col] = 'high'
+        elif col == 'Low':
+            rename[col] = 'low'
+        elif col == 'Close':
+            rename[col] = 'close'
+        elif col == 'Shares Traded':
+            rename[col] = 'volume'
+        elif col.startswith('Turnover'):
+            rename[col] = 'turnover_cr'
+    frame = frame.rename(columns=rename)
+
+    required = {'timestamp', 'open', 'high', 'low', 'close'}
+    missing = required - set(frame.columns)
+    if missing:
+        raise ValueError(f'Daily CSV missing columns: {sorted(missing)}')
+
+    frame['timestamp'] = pd.to_datetime(
+        frame['timestamp'], format='%d-%b-%Y', errors='coerce')
+    frame = frame.dropna(subset=['timestamp']).sort_values('timestamp')
+    if frame.empty:
+        raise ValueError('No valid daily dates found in CSV')
+
+    for col in ('open', 'high', 'low', 'close', 'volume', 'turnover_cr'):
+        if col in frame.columns:
+            frame[col] = pd.to_numeric(frame[col], errors='coerce')
+    frame = frame.dropna(subset=['open', 'high', 'low', 'close'])
+    if frame.empty:
+        raise ValueError('No valid OHLC values found in CSV')
+
+    frame = frame.set_index('timestamp')
+    frame.index = frame.index.tz_localize('Asia/Kolkata')
+    return frame
+
+
+def load_local_daily_context(st_session):
+    """Load the local daily CSV into context-only session state."""
+    try:
+        daily = parse_local_daily_csv()
+    except Exception as exc:
+        st.error(f'Could not load daily context CSV: {type(exc).__name__}: {exc}')
+        st_session.daily_context_data = None
+        st_session.daily_context_loaded = False
+        return
+
+    st_session.daily_context_data = daily
+    st_session.daily_context_source = LOCAL_DAILY_PATH.name
+    st_session.daily_context_loaded = True
+    st.info(
+        f'Loaded {len(daily)} daily candles ({daily.index[0].date()} to '
+        f'{daily.index[-1].date()}) as **daily context only**. '
+        'This is NOT 5-minute intraday data; entries and backtests still '
+        'require real 5m broker candles or the clearly labeled demo dataset.'
+    )
+
+
+def clear_local_daily_context(st_session):
+    st_session.daily_context_data = None
+    st_session.daily_context_source = ''
+    st_session.daily_context_loaded = False
+
+
+def render_daily_context_panel():
+    """Show higher-timeframe context without feeding the intraday engine."""
+    daily = st.session_state.get('daily_context_data')
+    if daily is None or daily.empty:
+        return
+
+    strategy_cfg = load_yaml_config('strategy.yaml')
+    fast_period = int(strategy_cfg.get('daily_ema_fast', 20))
+    slow_period = int(strategy_cfg.get('daily_ema_slow', 50))
+    atr_period = int(strategy_cfg.get('daily_atr_period', 14))
+
+    close = daily['close']
+    fast_ema = close.ewm(span=fast_period, adjust=False).mean()
+    slow_ema = close.ewm(span=slow_period, adjust=False).mean()
+    daily_atr = calculate_atr(daily['high'], daily['low'], close, atr_period)
+
+    last_close = float(close.iloc[-1])
+    prev_close = float(close.iloc[-2]) if len(close) > 1 else last_close
+    day_change = ((last_close / prev_close) - 1) * 100 if prev_close else 0.0
+    period_high = float(daily['high'].max())
+    period_low = float(daily['low'].min())
+    from_high = ((last_close / period_high) - 1) * 100 if period_high else 0.0
+    atr_value = float(daily_atr.iloc[-1]) if pd.notna(daily_atr.iloc[-1]) else 0.0
+    trend = ('BULLISH' if fast_ema.iloc[-1] > slow_ema.iloc[-1]
+             else 'BEARISH')
+
+    st.subheader('Daily Higher-Timeframe Context')
+    st.caption(
+        f'LOCAL DAILY CSV (USER-SUPPLIED) — CONTEXT ONLY — NOT 5M ENTRY DATA '
+        f'· {st.session_state.get("daily_context_source", "")}'
+    )
+
+    col1, col2, col3, col4, col5 = st.columns(5)
+    col1.metric('Last daily close', f'{last_close:,.2f}', f'{day_change:+.2f}%')
+    col2.metric(f'EMA {fast_period}/{slow_period}', trend)
+    col3.metric('Period high', f'{period_high:,.2f}', f'{from_high:+.2f}%')
+    col4.metric('Period low', f'{period_low:,.2f}')
+    col5.metric(f'Daily ATR ({atr_period})', f'{atr_value:,.2f}',
+                f'{(atr_value / last_close * 100) if last_close else 0:.2f}%')
+
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=daily.index, y=close, mode='lines', name='Daily close',
+        line=dict(color='#1f77b4', width=2)))
+    fig.add_trace(go.Scatter(
+        x=daily.index, y=fast_ema, mode='lines', name=f'EMA {fast_period}',
+        line=dict(color='#2ca02c', width=1)))
+    fig.add_trace(go.Scatter(
+        x=daily.index, y=slow_ema, mode='lines', name=f'EMA {slow_period}',
+        line=dict(color='#d62728', width=1)))
+    fig.update_layout(
+        title='Daily close with trend context',
+        xaxis_title='Date', yaxis_title='NIFTY 50',
+        hovermode='x unified', template='plotly_white', height=360)
+    st.plotly_chart(fig, use_container_width=True)
+
+    st.info(
+        'Use this only for daily bias and volatility context. Do not use it to '
+        'generate 5m entries, VWAP, or intraday signals. Real 5m/15m/1h candles '
+        'must come from the connected broker feed.'
+    )
 
 
 # Page functions

@@ -43,6 +43,17 @@ python -m streamlit run dashboard\app.py
 Open <http://localhost:8501>. Select **Demo Data** in the sidebar to load the
 clearly labeled synthetic dataset in `datasets/nifty_demo_5m.csv`.
 
+### Local daily history CSV
+
+`NIFTY 50-28-11-2025-to-28-11-2026.csv` contains **247 daily bars**
+(28-Nov-2025 → 27-Nov-2026). Enable **Use local daily CSV as context** in the
+sidebar to show daily EMA trend, ATR, period high/low and a daily chart on the
+Overview page.
+
+This data is **context only**. Daily OHLC cannot produce real 5-minute candles,
+VWAP or intraday signals, so it is never used for entries, backtests or paper
+execution. Those still require 5m/15m/1h candles from the connected broker.
+
 ## Configuration
 
 - `config/strategy.yaml` — timeframes, trading window, setups, stops, targets

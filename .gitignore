@@ -21,6 +21,4 @@ env/
 data/raw/*.csv
 data/processed/*.csv
 *.log
-pytest_output*.txt
-pytest_final.txt
-pytest_runtime.txt
+pytest_*.txt
