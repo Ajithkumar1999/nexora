@@ -20,7 +20,7 @@ paper trading, and strictly gated live execution.
 | Strategy Configuration | YAML-driven strategy parameters |
 | Risk Management | YAML-driven capital, loss and exposure limits |
 | AI Insights | Advisory-only agent analysis |
-| Strategy Comparison | Aggregate setup / regime / target analysis |
+| Strategy Comparison | Real completed-run comparison by period, setup and tested settings |
 
 ### Where do I enter broker API details?
 
@@ -54,8 +54,34 @@ This data is **context only**. Daily OHLC cannot produce real 5-minute candles,
 VWAP or intraday signals, so it is never used for entries, backtests or paper
 execution. Those still require 5m/15m/1h candles from the connected broker.
 
+## Backtest workflow
+
+The **Backtest** page never displays sample or projected performance. Every
+KPI, chart, comparison row and trade row is computed by `BacktestEngine` from
+completed trades for the selected date range.
+
+1. Load 5-minute NIFTY data (real yfinance feed or the clearly labeled demo
+   dataset), then open **Backtest**.
+2. Choose `1 Month`, `3 Months`, `6 Months`, `1 Year` or `Custom Date Range`;
+   set capital, lots, lot size, strategy, direction, costs, slippage, stops,
+   targets, minimum R:R and AI score filter. Presets are anchored to the latest
+   real candle; custom ranges are clamped to real data.
+3. Click **Run Backtest** for a fresh, uniquely identified run, or
+   **Run All Periods** to run independent backtests for the four presets with
+   the same settings.
+4. Review the KPI cards, nine interactive Plotly analytics charts, the
+   trade-by-trade table (with CSV export) and the period comparison table.
+5. Open, compare, delete or re-run saved runs under **Previous backtests**.
+
+Total quantity is `lots × lot size` (for example `3 × 65 = 195`). Gross P&L,
+costs, equity, drawdown, monthly P&L and all amount-based averages scale with
+that quantity; trade selection and win rate do not. With fixed lots, the
+per-trade sizing heuristic is informational — hard limits (daily loss, trade
+count, consecutive losses, minimum R:R and trading hours) still apply.
+
 ## Configuration
 
+- `config/backtest.yaml` — Backtest page defaults, preset lots, cost and fill settings
 - `config/strategy.yaml` — timeframes, trading window, setups, stops, targets
 - `config/risk.yaml` — capital, risk per trade, daily loss, trade limits, costs
 - `config/broker.yaml` — broker adapter settings and paper fill behavior
@@ -115,4 +141,5 @@ python -m pytest -q
 The suite covers encryption, auth expiry/failure, rate limits, disconnects,
 paper execution, live validation, duplicate prevention, partial fills,
 reconciliation, kill switch, mode isolation, VWAP session resets, backtest
-runtime behavior and every Streamlit page.
+runtime behavior, lot-based P&L, Indian costs, metrics, period boundaries,
+real period comparison, the Backtest UI workflow and every Streamlit page.

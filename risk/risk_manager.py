@@ -233,17 +233,26 @@ class RiskGuard:
         
         return True, None
     
-    def vet_trade(self, trade_plan, daily_stats, existing_positions=None):
+    def vet_trade(self, trade_plan, daily_stats, existing_positions=None,
+                  enforce_position_size=True, enforce_daily_loss_warning=True):
         """Run full risk engine validation on a trade plan.
         
         This is the main entry point. The risk engine can veto any trade.
         AI cannot override this.
-        
+
+        ``enforce_position_size`` and ``enforce_daily_loss_warning`` default to
+        True for every live/paper call. A backtest that explicitly uses fixed
+        lots may disable only those two sizing heuristics; hard limits (daily
+        loss, trade count, consecutive losses, minimum R:R, trading hours)
+        always remain enforced.
+
         Args:
             trade_plan: TradePlan object from entry engine
             daily_stats: Daily statistics dictionary
             existing_positions: List of currently open trades
-            
+            enforce_position_size: Apply per-trade/daily risk sizing limits
+            enforce_daily_loss_warning: Veto near (80%) daily loss limit
+
         Returns:
             (approved: bool, reason: str or None)
                 - If approved: (True, None)
@@ -281,7 +290,8 @@ class RiskGuard:
             return False, rr_reason
         
         # Check 5: Position size validation
-        if entry_price is not None and stop_loss is not None:
+        if (enforce_position_size and entry_price is not None
+                and stop_loss is not None):
             size_allowed, size_reason = self.check_position_size(
                 quantity, entry_price, stop_loss, direction, existing_positions)
             if not size_allowed:
@@ -296,7 +306,7 @@ class RiskGuard:
         if not loss_check:
             if lock_check:
                 return False, "Daily loss limit hit - trading locked until next session"
-            else:
+            elif enforce_daily_loss_warning:
                 return False, "Daily loss limit approaching - reduce position size"
         
         # Check 7: Exposure limit
@@ -310,7 +320,12 @@ class RiskGuard:
         
         # Check 8: No overnight positions (intraday only)
         # Check trade timing
-        trade_time = trade_plan.timestamp if hasattr(trade_plan, 'timestamp') else datetime.now().time()
+        if hasattr(trade_plan, 'get'):
+            trade_time = trade_plan.get('timestamp', datetime.now().time())
+        else:
+            trade_time = getattr(trade_plan, 'timestamp', datetime.now().time())
+        if isinstance(trade_time, pd.Timestamp):
+            trade_time = trade_time.to_pydatetime()
         if isinstance(trade_time, datetime):
             trade_time = trade_time.time()
         

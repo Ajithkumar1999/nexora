@@ -20,7 +20,9 @@ generating signals and simulating execution at each bar close.
 import numpy as np
 import pandas as pd
 from datetime import datetime, time
+import json
 import logging
+import uuid
 from collections import defaultdict
 import warnings
 
@@ -53,16 +55,26 @@ class FillModel:
         self.slippage_pct = slippage_pct
         self.brokerage = brokerage
         self.exchange_fee = exchange_fee
-        self.gst = gst
-        self.stt = stt
-    
+        # Config uses fractions (0.18 == 18%, 0.001 == 0.1%). Accept display
+        # percentages as well without silently charging 100x too little.
+        self.gst = gst / 100.0 if gst > 0.01 else gst
+        self.stt = stt / 100.0 if stt > 0.01 else stt
+
+    def _base_fee(self, price, sell_side):
+        """Brokerage, exchange fee and applicable Indian transaction taxes."""
+        fee = self.brokerage + self.exchange_fee + (self.brokerage * self.gst)
+        # Intraday equity STT is levied on the sell side only.
+        if sell_side:
+            fee += price * self.stt
+        return fee
+
     def fill_long_entry(self, entry_price, slippage_override=None):
         """Fill a long entry order.
         
         For long: we buy at (entry_price + slippage)
         Slippage moves price against us.
         """
-        slippage = slippage_override if slippage_override else self.slippage_pct
+        slippage = slippage_override if slippage_override is not None else self.slippage_pct
         # Conservative: assume fill at ask (higher than mid/close)
         # Standard: fill at close price + slippage
         # Optimistic: fill at close price (no slippage)
@@ -77,9 +89,8 @@ class FillModel:
             # Fill at close price
             fill_price = entry_price
         
-        # Fees for entry (brokerage + exchange + GST on brokerage)
-        # STT is typically on exit for intraday, but we'll account
-        entry_fees = self.brokerage + self.exchange_fee + (self.brokerage * self.gst / 100)
+        # Entry is a buy for a long trade: no intraday STT on the buy side.
+        entry_fees = self._base_fee(fill_price, sell_side=False)
         
         return {
             'fill_price': fill_price,
@@ -94,7 +105,7 @@ class FillModel:
         For long: we sell at (exit_price - slippage)
         Slippage reduces our exit proceeds.
         """
-        slippage = slippage_override if slippage_override else self.slippage_pct
+        slippage = slippage_override if slippage_override is not None else self.slippage_pct
         
         if self.mode == 'conservative':
             # Fill at bid (lower than mid) = worse exit
@@ -104,10 +115,8 @@ class FillModel:
         else:  # optimistic
             fill_price = exit_price
         
-        # Fees for exit: brokerage + exchange + STT + GST
-        # STT applicable on sell side for intraday
-        exit_fees = self.brokerage + self.exchange_fee + \
-                    (exit_price * self.stt / 100) + (self.brokerage * self.gst / 100)
+        # Long exit is a sell: intraday STT applies.
+        exit_fees = self._base_fee(fill_price, sell_side=True)
         
         return {
             'fill_price': fill_price,
@@ -122,7 +131,7 @@ class FillModel:
         For short: we sell at (entry_price - slippage)
         Slippage means we buy back at higher price = worse entry.
         """
-        slippage = slippage_override if slippage_override else self.slippage_pct
+        slippage = slippage_override if slippage_override is not None else self.slippage_pct
         
         if self.mode == 'conservative':
             # Fill at bid (lower) for short = we sell higher = better?
@@ -134,8 +143,8 @@ class FillModel:
         else:  # optimistic
             fill_price = entry_price
         
-        # Fees for short entry
-        entry_fees = self.brokerage + self.exchange_fee + (self.brokerage * self.gst / 100)
+        # Short entry is a sell: intraday STT applies.
+        entry_fees = self._base_fee(fill_price, sell_side=True)
         
         return {
             'fill_price': fill_price,
@@ -150,7 +159,7 @@ class FillModel:
         For short: we buy back at (exit_price + slippage)
         Slippage increases our cost to close.
         """
-        slippage = slippage_override if slippage_override else self.slippage_pct
+        slippage = slippage_override if slippage_override is not None else self.slippage_pct
         
         if self.mode == 'conservative':
             # Fill at ask (higher) for short = we buy back at higher price = worse
@@ -160,9 +169,8 @@ class FillModel:
         else:  # optimistic
             fill_price = exit_price
         
-        # Fees for short exit: brokerage + exchange + STT + GST
-        exit_fees = self.brokerage + self.exchange_fee + \
-                    (exit_price * self.stt / 100) + (self.brokerage * self.gst / 100)
+        # Short exit is a buy: no intraday STT on the buy side.
+        exit_fees = self._base_fee(fill_price, sell_side=False)
         
         return {
             'fill_price': fill_price,
@@ -367,33 +375,65 @@ class BacktestEngine:
             capital: Initial capital in INR
             fill_model_mode: 'conservative', 'standard', or 'optimistic'
         """
-        self.data = data
+        self.data = data.copy()
         self.config = config or {}
         self.risk_config = risk_config or {}
-        self.capital = capital
-        
-        # Initialize fill model
+        self.capital = float(capital)
+
+        # All trading parameters come from config/risk config. The defaults below
+        # only apply to direct programmatic use of the engine.
+        self.lot_size = int(self.config.get('lot_size', self.risk_config.get('lot_size', 25)))
+        self.lots = self.config.get('lots')
+        self.lots = int(self.lots) if self.lots else None
+        self.position_sizing = str(
+            self.config.get('position_sizing', 'fixed_lots' if self.lots else 'risk')
+        ).lower()
+        self.tick_size = float(self.config.get('tick_size', self.risk_config.get('tick_size', 0.25)))
+
+        # Initialize fill model from configured costs.
         self.fill_model = FillModel(
             mode=fill_model_mode,
-            slippage_pct=self.config.get('slippage_pct', 0.001),
-            brokerage=self.config.get('brokerage', 10.0),
-            exchange_fee=self.config.get('exchange_fee', 5.0),
-            gst=self.config.get('gst', 0.18),
-            stt=self.config.get('stt', 0.001)
+            slippage_pct=float(self.config.get('slippage_pct', 0.001)),
+            brokerage=float(self.config.get('brokerage', self.risk_config.get('brokerage_per_order', 10.0))),
+            exchange_fee=float(self.config.get('exchange_fee', self.risk_config.get('exchange_fee_per_order', 5.0))),
+            gst=float(self.config.get('gst', self.risk_config.get('gst_percentage', 0.18))),
+            stt=float(self.config.get('stt', self.risk_config.get('stt_percentage', 0.001)))
         )
-        
+
         # Strategy configuration
         self.sl_method = self.config.get('sl_method', 'ATR')
-        self.atr_period = self.config.get('atr_period', 14)
-        self.sl_atr_multiplier = self.config.get('sl_atr_multiplier', 1.2)
-        self.min_risk_reward = self.config.get('min_risk_reward', 1.5)
-        self.max_trades_per_day = self.config.get('max_trades_per_day', 3)
-        self.risk_per_trade_pct = self.config.get('risk_per_trade', 0.005)
-        
-        # Target configuration
+        self.atr_period = int(self.config.get('atr_period', 14))
+        self.sl_atr_multiplier = float(self.config.get('sl_atr_multiplier', 1.2))
+        self.min_risk_reward = float(self.config.get('min_risk_reward', self.risk_config.get('min_risk_reward', 1.5)))
+        self.max_trades_per_day = int(self.config.get('max_trades_per_day', self.risk_config.get('max_trades_per_day', 3)))
+        self.max_consecutive_losses = int(self.config.get('max_consecutive_losses', self.risk_config.get('max_consecutive_losses', 2)))
+        self.risk_per_trade_pct = float(self.config.get('risk_per_trade', self.risk_config.get('risk_per_trade', 0.005)))
+        self.daily_loss_limit_pct = float(self.config.get('daily_loss_limit', self.risk_config.get('daily_loss_limit', 0.01)))
+        self.min_setup_score = float(self.config.get('min_setup_score', self.config.get('min_ai_score', 65)))
+        self.trading_start = pd.Timestamp(self.config.get('trading_start', '09:30')).time()
+        self.trading_end = pd.Timestamp(self.config.get('trading_end', '14:30')).time()
+        self.entry_order_validity_bars = int(self.config.get('entry_order_validity_bars', 3))
+
+        configured_setups = self.config.get('strategies') or self.config.get('enabled_strategies')
+        self.strategy_filter = set(configured_setups) if configured_setups else set()
+        self.direction_filter = str(self.config.get('direction_filter', 'BOTH')).upper()
+
+        # Target / stop configuration
         self.target_mode = self.config.get('target_mode', 'hybrid')
-        self.target_1r_pct = self.config.get('target_1r_pct', 50)
-        
+        self.target_1r_pct = float(self.config.get('target_1r_pct', 50))
+        self.partial_exit_pct = float(self.config.get('partial_exit_pct', 50)) / 100.0
+        self.enable_trailing = bool(self.config.get('enable_trailing', True))
+        self.trailing_mode = str(self.config.get('trailing_mode', 'ATR'))
+        self.trailing_atr_multiplier = float(self.config.get('atr_trailing_multiplier', 1.5))
+        self.breakeven_activate_at = float(self.config.get('breakeven_activate_at', 1.0))
+        self.breakeven_offset = float(self.config.get('breakeven_offset', 0.0))
+
+        # Provenance / reproducibility metadata.
+        self.data_source = str(self.config.get('data_source', ''))
+        self.data_version = str(self.config.get('data_version', ''))
+        self.run_id = str(uuid.uuid4())
+        self.run_timestamp = pd.Timestamp.now(tz='Asia/Kolkata').isoformat()
+
         # State tracking
         self.bar_index = 0
         self.signals_generated = 0
@@ -1212,7 +1252,10 @@ class BacktestEngine:
             if (hist_lows[i] <= hist_lows[i-lookback] and hist_lows[i] <= hist_lows[i+lookback]):
                 swing_low_price = hist_lows[i]
                 break
-        
+
+        if swing_low_price is None:
+            return signals
+
         # Condition 6: Pullback does not break last valid swing low
         pullback_valid = True
         if swing_low_price is not None:
@@ -1393,755 +1436,895 @@ class BacktestEngine:
         return round(score, 1)
     
     def _validate_signal(self, signal, bar_index):
-        """Validate and potentially modify a trade signal.
-        
-        Applies risk engine checks and returns modified SignalInfo or None.
-        """
-        # Check basic requirements
+        """Validate a signal against configured strategy and risk filters."""
         if signal.direction == 'NO_TRADE':
             return None
-        
-        # Check minimum setup score
-        min_score = self.config.get('min_setup_score', 65)
-        if signal.setup_score < min_score:
-            logger.debug(f"Signal rejected: setup score {signal.setup_score} < {min_score}")
+
+        if self.strategy_filter and signal.setup_type not in self.strategy_filter:
+            logger.debug(f"Signal rejected: setup {signal.setup_type} not selected")
             return None
-        
-        # Check risk/reward minimum
-        if signal.risk_reward is not None and signal.risk_reward < self.min_risk_reward:
-            logger.debug(f"Signal rejected: R:R {signal.risk_reward:.2f} < {self.min_risk_reward}")
+
+        if self.direction_filter == 'LONG_ONLY' and signal.direction != 'LONG':
             return None
-        
-        # Check that entry price is defined
+        if self.direction_filter == 'SHORT_ONLY' and signal.direction != 'SHORT':
+            return None
+
+        if signal.setup_score < self.min_setup_score:
+            logger.debug(f"Signal rejected: setup score {signal.setup_score} < {self.min_setup_score}")
+            return None
+
         if signal.entry_price is None:
             return None
-        
-        # Check that stop-loss is defined
+
         if signal.initial_stop_loss is None:
-            # Calculate default SL
-            # Use ATR-based method
             atr = self.data.iloc[bar_index]['atr'] if bar_index < len(self.data) else 1.0
+            if not np.isfinite(atr) or atr <= 0:
+                atr = self.tick_size
             if signal.direction == 'LONG':
                 signal.initial_stop_loss = signal.entry_price - (self.sl_atr_multiplier * atr)
             else:
                 signal.initial_stop_loss = signal.entry_price + (self.sl_atr_multiplier * atr)
-        
-        # Check trading hours
+
+        if signal.target_1 is None:
+            risk = abs(signal.entry_price - signal.initial_stop_loss)
+            signal.target_1 = (signal.entry_price + risk * self.min_risk_reward
+                              if signal.direction == 'LONG'
+                              else signal.entry_price - risk * self.min_risk_reward)
+        if signal.target_2 is None:
+            risk = abs(signal.entry_price - signal.initial_stop_loss)
+            signal.target_2 = (signal.entry_price + risk * self.min_risk_reward * 2
+                              if signal.direction == 'LONG'
+                              else signal.entry_price - risk * self.min_risk_reward * 2)
+
+        risk_points = abs(signal.entry_price - signal.initial_stop_loss)
+        if risk_points <= 0:
+            return None
+        if signal.risk_reward is None:
+            reward_points = abs(signal.target_1 - signal.entry_price)
+            signal.risk_reward = reward_points / risk_points
+        if signal.risk_reward < self.min_risk_reward:
+            logger.debug(f"Signal rejected: R:R {signal.risk_reward:.2f} < {self.min_risk_reward}")
+            return None
+
+        # Long stops must sit below entry; short stops must sit above entry.
+        if signal.direction == 'LONG' and signal.initial_stop_loss >= signal.entry_price:
+            return None
+        if signal.direction == 'SHORT' and signal.initial_stop_loss <= signal.entry_price:
+            return None
+
         bar_time = self.data.index[bar_index] if bar_index < len(self.data) else self.data.index[0]
         if hasattr(bar_time, 'hour'):
             t = bar_time.time()
-            trading_start = time(9, 30)
-            trading_end = time(14, 30)
-            if t < trading_start or t > trading_end:
+            if t < self.trading_start or t > self.trading_end:
                 logger.debug(f"Signal rejected: outside trading hours {t}")
                 return None
-        
-        # Signal validated - return it
+
         return signal
     
-    def execute_trade(self, signal, capital, daily_stats):
-        """Execute a trade signal with realistic fill modeling.
-        
-        Returns:
-        - trade_id: Identifier for the trade
-        - TradeDetails object with all trade data
-        """
+    def execute_trade(self, signal, capital, daily_stats,
+                      bar_index=None, entry_price_override=None):
+        """Execute a validated signal when the next completed candle reaches it."""
         direction = signal.direction
-        entry_price = signal.entry_price
+        entry_price = float(entry_price_override or signal.entry_price)
         stop_loss = signal.initial_stop_loss
         target_1 = signal.target_1
         target_2 = signal.target_2
         setup_type = signal.setup_type
         regime = signal.market_regime
-        
-        # Calculate quantity using risk engine
-        risk_pct = self.risk_config.get('risk_per_trade', 0.005)
-        
-        # Position sizing
-        from trade_management.position_manager import PositionSizer
-        sizer = PositionSizer({
-            'capital': capital,
-            'risk_per_trade': risk_pct,
-            'lot_size': 25,
-            'tick_size': 0.25,
-            'brokerage_per_order': 10.0,
-            'exchange_fee_per_order': 5.0
-        })
-        
-        # Calculate risk-based quantity
-        # For long: risk = entry - SL (SL is below entry)
-        # For short: risk = SL - entry (SL is above entry)
+
+        # Historical daily limits are enforced by the engine, not by wall-clock
+        # time in the risk guard.
+        if daily_stats.get('entries_today', 0) >= self.max_trades_per_day:
+            self.trades_rejected += 1
+            return None
+        if daily_stats.get('consecutive_losses', 0) >= self.max_consecutive_losses:
+            self.trades_rejected += 1
+            return None
+        if daily_stats.get('realized_pnl_today', 0) <= -capital * self.daily_loss_limit_pct:
+            self.trades_rejected += 1
+            return None
+
+        risk_pct = self.risk_per_trade_pct
+
         price_risk = abs(entry_price - stop_loss)
-        
-        if price_risk == 0:
+        if price_risk <= 0:
             logger.error("Zero price risk, cannot calculate quantity")
             return None
-        
-        # Risk amount per trade
-        risk_amount = capital * risk_pct
-        
-        # Quantity = risk_amount / price_risk (in index points)
-        # Then adjust for lot size
-        raw_qty = risk_amount / price_risk
-        lots = np.ceil(raw_qty / 25)  # NIFTY lot size
-        quantity = lots * 25
-        
-        # Recalculate actual risk
+
+        if self.position_sizing == 'fixed_lots' and self.lots:
+            # The dashboard's selected lots directly drive every P&L figure.
+            lots = self.lots
+            quantity = int(lots * self.lot_size)
+        else:
+            from trade_management.position_manager import PositionSizer
+            sizer = PositionSizer({
+                'capital': capital,
+                'risk_per_trade': risk_pct,
+                'lot_size': self.lot_size,
+                'tick_size': self.tick_size,
+                'brokerage_per_order': self.fill_model.brokerage,
+                'exchange_fee_per_order': self.fill_model.exchange_fee,
+            })
+            risk_amount = capital * risk_pct
+            raw_qty = risk_amount / price_risk
+            lots = int(np.ceil(raw_qty / self.lot_size))
+            quantity = lots * self.lot_size
+            del sizer  # sizing is intentionally explicit and deterministic
+
+        if quantity <= 0:
+            return None
         actual_risk = quantity * price_risk
-        
+
         # Validate with risk guard
         from risk.risk_manager import RiskGuard
         risk_guard = RiskGuard({
             'capital': capital,
             'risk_per_trade': risk_pct,
-            'daily_loss_limit': 0.01,
+            'daily_loss_limit': self.daily_loss_limit_pct,
             'max_trades_per_day': self.max_trades_per_day,
-            'min_risk_reward': self.min_risk_reward
+            'max_consecutive_losses': self.max_consecutive_losses,
+            'min_risk_reward': self.min_risk_reward,
         })
-        
-        # Create trade plan-like dict for risk validation
+
+        entry_time = (self.data.index[bar_index] if bar_index is not None
+                      and bar_index < len(self.data) else signal.timestamp)
+
         trade_plan_dict = {
             'direction': direction,
             'entry_price': entry_price,
             'initial_stop_loss': stop_loss,
-            'risk_reward': signal.risk_reward,
+            'risk_reward': signal.risk_reward or self.min_risk_reward,
             'quantity': quantity,
-            'timestamp': signal.timestamp
+            'timestamp': entry_time,
         }
-        
-        # Daily stats for risk check
+
         daily_stats_copy = {
             'realized_pnl_today': daily_stats.get('realized_pnl_today', 0.0),
-            'unrealized_pnl_open': daily_stats.get('unrealized_pnl_today', 0.0),
+            'unrealized_pnl_open': daily_stats.get('unrealized_pnl_open', 0.0),
             'net_exposure': daily_stats.get('net_exposure', 0.0),
-            'total_trades_today': daily_stats.get('total_trades_today', 0),
-            'last_trade_was_loss': daily_stats.get('last_trade_was_loss', False)
+            'total_trades_today': daily_stats.get('entries_today', 0),
+            'last_trade_was_loss': daily_stats.get('last_trade_was_loss', False),
         }
         
-        approved, reason = risk_guard.vet_trade(trade_plan_dict, daily_stats_copy)
+        # Fixed lots are an explicit user selection in a backtest. Sizing
+        # heuristics must not veto them or lot changes would silently alter
+        # trade selection. Hard risk limits stay fully enforced.
+        fixed_lots = self.position_sizing == 'fixed_lots' and bool(self.lots)
+        approved, reason = risk_guard.vet_trade(
+            trade_plan_dict, daily_stats_copy,
+            enforce_position_size=not fixed_lots,
+            enforce_daily_loss_warning=not fixed_lots,
+        )
         
         if not approved:
             logger.info(f"Trade rejected by risk engine: {reason}")
             self.trades_rejected += 1
             return None
         
-        # Execute entry with fill model
-        # For long entry: buy at entry_price + slippage
-        entry_fill = self.fill_model.fill_long_entry(entry_price)
-        
-        # Create trade details
+        # Execute entry with direction-aware fill model.
+        entry_fill = (self.fill_model.fill_long_entry(entry_price)
+                      if direction == 'LONG'
+                      else self.fill_model.fill_short_entry(entry_price))
+
         trade_id = f"bt_{self.trade_id_counter}"
         self.trade_id_counter += 1
-        
-        # Determine exit prices based on targets and stop
-        # We'll simulate the trade running and closing at targets or stop
-        
-        # For now, we'll record the entry and let the backtest loop handle exits
-        # Actually, let's simulate the full trade here with target/trailing logic
-        
-        # Find the exit bar - we need to look forward in data
-        # But we must avoid look-ahead bias
-        # In a real event-driven backtest, we'd process exits bar-by-bar
-        # For this implementation, we'll mark the trade as entered and track it
-        
+        fill_price = entry_fill['fill_price']
+
         trade_details = {
             'trade_id': trade_id,
             'direction': direction,
             'setup_type': setup_type,
             'market_regime': regime,
+            'regime': regime,
             'entry_price': entry_price,
-            'fill_price': entry_fill['fill_price'],
-            'entry_slippage': entry_fill['slippage_cost'],
+            'fill_price': fill_price,
+            'entry_slippage_per_unit': entry_fill['slippage_cost'],
             'entry_fees': entry_fill['fees'],
             'entry_total_cost': entry_fill['total_cost'],
+            'entry_bar_index': bar_index,
+            'entry_time': entry_time,
+            'exit_bar_index': None,
+            'exit_time': None,
+            'lots': lots,
+            'lot_size': self.lot_size,
             'quantity': quantity,
+            'initial_quantity': quantity,
             'initial_stop_loss': stop_loss,
+            'final_stop': stop_loss,
             'current_stop': stop_loss,
             'target_1': target_1,
             'target_2': target_2,
-            'risk_reward': signal.risk_reward,
+            'target': target_1,
+            'risk_reward': signal.risk_reward or self.min_risk_reward,
+            'ai_score': signal.setup_score,
             'setup_score': signal.setup_score,
-            'entry_bar_index': signal.timestamp,
-            'regime': regime,
+            'initial_risk_amount': actual_risk,
             'supporting_evidence': signal.supporting_evidence,
             'conflicting_evidence': signal.conflicting_evidence,
             'invalidation_conditions': signal.invalidation_conditions,
-            'highest_price_since_entry': entry_fill['fill_price'],
-            'lowest_price_since_entry': entry_fill['fill_price'],
+            'highest_price_since_entry': fill_price,
+            'lowest_price_since_entry': fill_price,
+            'gross_pnl': 0.0,
             'realized_pnl': 0.0,
+            'partial_pnl': 0.0,
+            'partial_gross_pnl': 0.0,
+            'partial_fees': 0.0,
+            'partial_slippage': 0.0,
+            'partial_exits': [],
             'fees': entry_fill['fees'],
-            'slippage': entry_fill['slippage_cost'],
+            'slippage': entry_fill['slippage_cost'] * quantity,
+            'total_costs': entry_fill['total_cost'],
             'exit_reason': None,
-            'exit_bar_index': None,
             'exit_price': None,
             'partial_exit': False,
             'breakeven_triggered': False,
             'trailing_active': False,
+            'ambiguous_collision': False,
         }
-        
-        # Capital after entry
-        capital_after_entry = capital - entry_fill['total_cost']
-        
+
         self.open_trades[trade_id] = trade_details
         self.daily_trades += 1
-        
+        daily_stats['entries_today'] = daily_stats.get('entries_today', 0) + 1
+
         logger.info(f"Trade {trade_id} entered: {direction} {quantity} units "
-                     f"at {entry_fill['fill_price']:.2f}, SL={stop_loss:.2f}, "
-                     f"R:R={signal.risk_reward:.2f}, score={signal.setup_score}")
-        
+                     f"({lots} lots x {self.lot_size}) at {fill_price:.2f}, "
+                     f"SL={stop_loss:.2f}, R:R={trade_details['risk_reward']:.2f}")
         return trade_details
     
     def process_bar_exits(self, bar, open_trades, capital, daily_stats):
-        """Process exits for all open trades at a given bar.
-        
-        This is the event-driven part: at each bar close, we check
-        all open trades for target hits, stop loss hits, etc.
-        
-        Args:
-            bar: Current BarEvent
-            open_trades: Dict of open trades
-            capital: Current capital
-            daily_stats: Daily stats
-            
-        Returns:
-            Updated open_trades, capital changes, P&L
-        """
+        """Process exits for open trades against one completed candle."""
         closed_trade_ids = []
-        
-        for trade_id, trade in open_trades.items():
-            # Update highest/lowest since entry
-            fill_price = trade['fill_price']
-            
-            if trade['direction'] == 'LONG':
-                trade['highest_price_since_entry'] = max(
-                    trade['highest_price_since_entry'], bar.high)
-                trade['lowest_price_since_entry'] = min(
-                    trade['lowest_price_since_entry'], bar.low)
-            else:  # SHORT
-                trade['highest_price_since_entry'] = max(
-                    trade['highest_price_since_entry'], bar.high)
-                trade['lowest_price_since_entry'] = min(
-                    trade['lowest_price_since_entry'], bar.low)
-            
-            # Check exit conditions
-            exit_reason = self._check_trade_exits(
-                trade, bar)
-            
+
+        for trade_id, trade in list(open_trades.items()):
+            trade['highest_price_since_entry'] = max(
+                trade['highest_price_since_entry'], bar.high)
+            trade['lowest_price_since_entry'] = min(
+                trade['lowest_price_since_entry'], bar.low)
+
+            exit_reason = self._check_trade_exits(trade, bar)
+
+            if exit_reason == 'partial_tp1':
+                self._handle_partial_exit(trade, bar)
+                continue
+
             if exit_reason:
-                # Execute exit
                 exit_fill = self._execute_exit(trade, bar, exit_reason)
-                
-                # Calculate P&L
-                pnl_result = self.fill_model.calculate_pnl(
-                    trade['direction'],
-                    trade['fill_price'],
-                    exit_fill['fill_price'],
-                    trade['quantity'],
-                    entry_fees=trade['entry_fees'],
-                    exit_fees=exit_fill['fees']
-                )
-                
-                # Update trade details
-                trade['realized_pnl'] = pnl_result['net_pnl']
-                trade['fees'] = exit_fill['fees'] + trade.get('entry_fees', 0)
-                trade['slippage'] = exit_fill['slippage_cost'] + trade.get('slippage', 0)
-                trade['exit_price'] = exit_fill['fill_price']
-                trade['exit_bar_index'] = bar.bar_index
-                trade['exit_reason'] = exit_reason
-                
-                # Update capital and daily stats
-                capital += pnl_result['net_pnl']
-                daily_stats['realized_pnl_today'] = daily_stats.get('realized_pnl_today', 0) + pnl_result['net_pnl']
-                daily_stats['total_trades_today'] = daily_stats.get('total_trades_today', 0) + 1
-                
-                # Track win/loss
-                if pnl_result['net_pnl'] > 0:
-                    daily_stats['winning_trades_today'] = daily_stats.get('winning_trades_today', 0) + 1
-                else:
-                    daily_stats['consecutive_losses'] = daily_stats.get('consecutive_losses', 0) + 1
-                
-                # Remove from open trades, add to closed
+                self._finalize_trade(trade, exit_fill, bar, exit_reason)
+                capital += trade['realized_pnl']
+
+                daily_stats['realized_pnl_today'] = (
+                    daily_stats.get('realized_pnl_today', 0.0) + trade['realized_pnl'])
+                daily_stats['closed_trades_today'] = (
+                    daily_stats.get('closed_trades_today', 0) + 1)
+                if trade['realized_pnl'] > 0:
+                    daily_stats['winning_trades_today'] = (
+                        daily_stats.get('winning_trades_today', 0) + 1)
+                    daily_stats['consecutive_losses'] = 0
+                    daily_stats['last_trade_was_loss'] = False
+                elif trade['realized_pnl'] < 0:
+                    daily_stats['consecutive_losses'] = (
+                        daily_stats.get('consecutive_losses', 0) + 1)
+                    daily_stats['last_trade_was_loss'] = True
+
+                self.closed_trades.append(trade.copy())
                 closed_trade_ids.append(trade_id)
-                
-                # Log the trade
-                logger.info(f"Trade {trade_id} closed: {exit_reason}, "
-                             f"P&L={pnl_result['net_pnl']:.2f}, "
-                             f"Gross={pnl_result['gross_pnl']:.2f}, "
-                             f"Fees={pnl_result['total_fees']:.2f}")
-        
-        # Remove closed trades
+            else:
+                # Update the trailing stop only after checking the completed bar,
+                # so a stop derived from this bar cannot retroactively fill here.
+                self._update_trailing_stop(trade, bar)
+
         for trade_id in closed_trade_ids:
-            if trade_id in open_trades:
-                del open_trades[trade_id]
-    
+            open_trades.pop(trade_id, None)
+        return capital
+
     def _check_trade_exits(self, trade, bar):
-        """Check if any exit condition is triggered for a trade.
-        
-        Returns:
-        - 'target_1': TP1 hit
-        - 'target_2': TP2 hit
-        - 'stop_loss': SL hit
-        - 'trailing_stop': Trailing SL hit
-        - None: no exit
-        """
+        """Determine exit priority using conservative intrabar collision rules."""
         direction = trade['direction']
-        entry_price = trade['fill_price']  # Use fill price
-        current_high = bar.high
-        current_low = bar.low
-        current_close = bar.close
-        
-        # Get current trailings SL
-        current_sl = trade['current_stop']
-        
-        # Check trailing stop first (if active)
-        if trade['trailing_active'] and current_sl is not None:
-            if direction == 'LONG':
-                if current_low <= current_sl:
-                    return 'trailing_stop'
-            elif direction == 'SHORT':
-                if current_high >= current_sl:
-                    return 'trailing_stop'
-        
-        # Check stop-loss
-        sl_hit = False
+        high, low = bar.high, bar.low
+        stop_level = (trade['current_stop'] if trade['trailing_active']
+                      else trade['initial_stop_loss'])
+
         if direction == 'LONG':
-            if current_low <= trade['initial_stop_loss']:
-                sl_hit = True
-        elif direction == 'SHORT':
-            if current_high >= trade['initial_stop_loss']:
-                sl_hit = True
-        
-        # Check target hits
-        tp_1_hit = False
-        tp_2_hit = False
-        
-        if direction == 'LONG':
-            tp_1_hit = current_close >= trade['target_1']
-            tp_2_hit = current_close >= trade['target_2']
-        elif direction == 'SHORT':
-            tp_1_hit = current_close <= trade['target_1']
-            tp_2_hit = current_close <= trade['target_2']
-        
-        # Handle partial exits
-        if tp_1_hit and not trade.get('partial_exit', False):
-            # Partial exit at TP1: close 50% of position
-            trade['partial_exit'] = True
-            trade['quantity'] = trade['quantity'] * 0.5  # Reduce by 50%
-            # Move remaining to trailing stop management
-            # For now, just record partial exit
-            # If only partial, we continue with remaining 50%
-            # Recalculate risk based on remaining quantity
-            # But we keep the trade open for remaining portion
-            # Return that we had partial exit but trade continues
-            return 'partial_tp1'
-        
-        # Priority: stop loss > target (conservative)
-        # If both SL and TP hit in same bar, conservative: SL first
+            sl_hit = low <= stop_level
+            tp_1_hit = high >= trade['target_1']
+            tp_2_hit = high >= trade['target_2']
+            trailing_hit = trade['trailing_active'] and low <= trade['current_stop']
+        else:
+            sl_hit = high >= stop_level
+            tp_1_hit = low <= trade['target_1']
+            tp_2_hit = low <= trade['target_2']
+            trailing_hit = trade['trailing_active'] and high >= trade['current_stop']
+
+        outcome, ambiguous = IntrabarCollisionHandler.determine_outcome(
+            sl_hit, tp_1_hit or tp_2_hit, direction,
+            stop_level, trade['target_1'], bar.close)
+        if ambiguous:
+            trade['ambiguous_collision'] = True
+            return 'stop_loss_hit_first'
+
         if sl_hit:
-            # Check if TP also hit
-            if tp_2_hit:
-                return 'stop_loss_hit_first'  # Ambiguous, conservative
             return 'stop_loss'
-        
-        if tp_1_hit:
-            return 'target_1'
-        
+        if trailing_hit:
+            return 'trailing_stop'
         if tp_2_hit:
             return 'target_2'
-        
-        # Check if trailing stop should activate (after +1R)
-        # This is simplified - full trailing logic in trailing stop manager
-        if trade.get('trailing_active', False):
-            # Check if price moved +1R
-            if direction == 'LONG':
-                risk = abs(entry_price - trade['initial_stop_loss'])
-                if (current_close - entry_price) >= risk:
-                    # +1R achieved, could move to breakeven
-                    pass  # Trailing already active
-        
+        if tp_1_hit:
+            return 'target_1' if trade.get('partial_exit') else 'partial_tp1'
         return None
-    
-    def _execute_exit(self, trade, bar, exit_reason):
-        """Execute trade exit with fill modeling.
-        
-        Returns:
-        - Fill result dict with fill_price, slippage, fees
-        """
-        direction = trade['direction']
-        entry_price = trade['fill_price']
-        exit_price_level = None
-        
-        if exit_reason == 'stop_loss':
-            exit_price_level = trade['initial_stop_loss']
-        elif exit_reason == 'target_1':
-            exit_price_level = trade['target_1']
-        elif exit_reason == 'target_2':
-            exit_price_level = trade['target_2']
+
+    def _resolve_exit_level(self, trade, bar, exit_reason):
+        """Choose a conservative fill level, including gap-through handling."""
+        if exit_reason == 'end_of_data':
+            return bar.close
+
+        if exit_reason in ('stop_loss', 'stop_loss_hit_first'):
+            level = (trade['current_stop'] if trade['trailing_active']
+                     else trade['initial_stop_loss'])
+            adverse_exit = True
         elif exit_reason == 'trailing_stop':
-            exit_price_level = trade['current_stop']
+            level = trade['current_stop']
+            adverse_exit = True
+        elif exit_reason == 'target_1':
+            level = trade['target_1']
+            adverse_exit = False
+        elif exit_reason == 'target_2':
+            level = trade['target_2']
+            adverse_exit = False
         elif exit_reason == 'partial_tp1':
-            # Partial exit at TP1 - we'll use TP1 price
-            exit_price_level = trade['target_1']
-        
-        if exit_price_level is None:
-            return self.fill_model.fill_long_exit(entry_price)  # Default
-        
-        # Use appropriate fill method based on direction
-        if direction == 'LONG':
-            return self.fill_model.fill_long_exit(exit_price_level)
+            level = trade['target_1']
+            adverse_exit = False
         else:
-            return self.fill_model.fill_short_exit(exit_price_level)
-    
-    def _handle_partial_exit(self, trade, exit_fill, bar):
-        """Handle partial exit at TP1, manage remaining 50% with trailing stop."""
-        # Reduce quantity by 50%
-        trade['quantity'] = trade['quantity'] * 0.5
-        
-        # Move remaining position to trailing stop
-        # Activate trailing stop for remaining position
+            return bar.close
+
+        # Adverse exits fill at the worse of open/level. Profitable limit exits
+        # fill at the better of open/level, but never assume a better price than
+        # the candle actually traded.
+        if trade['direction'] == 'LONG':
+            return min(bar.open, level) if adverse_exit else max(bar.open, level)
+        return max(bar.open, level) if adverse_exit else min(bar.open, level)
+
+    def _execute_exit(self, trade, bar, exit_reason):
+        """Execute a trade exit with direction-aware fill modeling."""
+        exit_price_level = self._resolve_exit_level(trade, bar, exit_reason)
+        if trade['direction'] == 'LONG':
+            return self.fill_model.fill_long_exit(exit_price_level)
+        return self.fill_model.fill_short_exit(exit_price_level)
+
+    def _handle_partial_exit(self, trade, bar):
+        """Book the configured partial exit and trail the remainder."""
+        exit_fill = self._execute_exit(trade, bar, 'partial_tp1')
+        partial_qty = trade['quantity'] * self.partial_exit_pct
+        pnl = self.fill_model.calculate_pnl(
+            trade['direction'], trade['fill_price'], exit_fill['fill_price'],
+            partial_qty, entry_fees=0.0, exit_fees=exit_fill['fees'])
+
+        trade['partial_pnl'] += pnl['net_pnl']
+        trade['partial_gross_pnl'] += pnl['gross_pnl']
+        trade['partial_fees'] += exit_fill['fees']
+        trade['partial_slippage'] += exit_fill['slippage_cost'] * partial_qty
+        trade['partial_exits'].append({
+            'time': bar.timestamp,
+            'price': exit_fill['fill_price'],
+            'quantity': partial_qty,
+            'net_pnl': pnl['net_pnl'],
+            'reason': 'partial_tp1',
+        })
+        trade['quantity'] -= partial_qty
+        trade['partial_exit'] = True
+
+        if self.enable_trailing:
+            trade['trailing_active'] = True
+            trade['current_stop'] = self._trailing_candidate(trade, bar)
+
+    def _trailing_candidate(self, trade, bar):
+        """Compute a trailing stop from data available up to this bar only."""
+        risk_points = abs(trade['fill_price'] - trade['initial_stop_loss'])
+        if risk_points <= 0:
+            return trade['current_stop']
+
+        if trade['direction'] == 'LONG':
+            breakeven = trade['fill_price'] + self.breakeven_offset * risk_points
+        else:
+            breakeven = trade['fill_price'] - self.breakeven_offset * risk_points
+
+        history = self.data.iloc[:bar.bar_index + 1] if 0 <= bar.bar_index < len(self.data) else self.data
+        candidate = breakeven
+        if self.trailing_mode in ('ATR', 'Hybrid', 'ATR Trailing'):
+            atr = self._last_atr(history)
+            if atr > 0:
+                candidate = (bar.high - atr * self.trailing_atr_multiplier
+                             if trade['direction'] == 'LONG'
+                             else bar.low + atr * self.trailing_atr_multiplier)
+        elif self.trailing_mode == 'Swing' and len(history) >= 10:
+            recent = history.tail(10)
+            candidate = (recent['low'].min() if trade['direction'] == 'LONG'
+                         else recent['high'].max())
+
+        if trade['direction'] == 'LONG':
+            return max(breakeven, candidate)
+        return min(breakeven, candidate)
+
+    def _update_trailing_stop(self, trade, bar):
+        """Activate/move the trailing stop after a favourable completed bar."""
+        if not self.enable_trailing or trade.get('partial_exit'):
+            return
+
+        risk_points = abs(trade['fill_price'] - trade['initial_stop_loss'])
+        if risk_points <= 0:
+            return
+        favourable_r = ((bar.high - trade['fill_price']) / risk_points
+                        if trade['direction'] == 'LONG'
+                        else (trade['fill_price'] - bar.low) / risk_points)
+        if favourable_r < self.breakeven_activate_at:
+            return
+
+        candidate = self._trailing_candidate(trade, bar)
+        if trade['direction'] == 'LONG':
+            trade['current_stop'] = max(trade['current_stop'], candidate)
+        else:
+            trade['current_stop'] = min(trade['current_stop'], candidate)
         trade['trailing_active'] = True
-        
-        # Set initial trailing stop at breakeven or based on configured mode
-        # For simplicity: move SL to entry (breakeven for remaining)
-        trade['current_stop'] = trade['entry_price'] if 'entry_price' in trade else trade['fill_price']
-        
-        logger.info(f"Partial exit executed: remaining quantity reduced to 50%, "
-                     f"trailing activated for remainder")
-    
+        trade['breakeven_triggered'] = True
+
+    def _finalize_trade(self, trade, exit_fill, bar, exit_reason):
+        """Calculate final gross/net P&L and enrich the closed trade record."""
+        remaining_qty = trade['quantity']
+        pnl = self.fill_model.calculate_pnl(
+            trade['direction'], trade['fill_price'], exit_fill['fill_price'],
+            remaining_qty, entry_fees=trade['entry_fees'],
+            exit_fees=exit_fill['fees'])
+
+        gross_pnl = trade.get('partial_gross_pnl', 0.0) + pnl['gross_pnl']
+        net_pnl = trade.get('partial_pnl', 0.0) + pnl['net_pnl']
+        total_fees = trade['entry_fees'] + trade.get('partial_fees', 0.0) + exit_fill['fees']
+        slippage_amount = (trade.get('slippage', 0.0)
+                           + exit_fill['slippage_cost'] * remaining_qty)
+
+        trade.update({
+            'gross_pnl': gross_pnl,
+            'realized_pnl': net_pnl,
+            'net_pnl': net_pnl,
+            'fees': total_fees,
+            'slippage': slippage_amount,
+            'total_costs': total_fees + slippage_amount,
+            'exit_price': exit_fill['fill_price'],
+            'exit_bar_index': bar.bar_index,
+            'exit_time': bar.timestamp,
+            'final_stop': trade['current_stop'],
+            'exit_reason': exit_reason,
+            'holding_minutes': (
+                (bar.timestamp - trade['entry_time']).total_seconds() / 60.0
+                if trade.get('entry_time') is not None else 0.0),
+            'r_multiple': (
+                net_pnl / trade['initial_risk_amount']
+                if trade.get('initial_risk_amount', 0) > 0 else 0.0),
+            # Partial exits reduce the live position; reporting keeps the
+            # originally selected quantity so lot-based results stay legible.
+            'quantity': trade.get('initial_quantity', trade['quantity']),
+        })
+
+    def _close_trades_at_bar(self, bar, open_trades, capital, daily_stats, reason):
+        """Flatten all open trades at a completed bar (no overnight positions)."""
+        for trade_id, trade in list(open_trades.items()):
+            exit_fill = self._execute_exit(trade, bar, reason)
+            self._finalize_trade(trade, exit_fill, bar, reason)
+            capital += trade['realized_pnl']
+            daily_stats['realized_pnl_today'] = (
+                daily_stats.get('realized_pnl_today', 0.0) + trade['realized_pnl'])
+            self.closed_trades.append(trade.copy())
+            open_trades.pop(trade_id, None)
+        return capital
+
     def run_backtest(self):
-        """Run the complete backtest.
-        
-        Event-driven approach:
-        1. Validate data
-        2. Calculate indicators
-        3. Generate signals bar-by-bar
-        4. Execute entries
-        5. Process exits bar-by-bar
-        6. Track performance
-        """
+        """Run the complete chronological, no-look-ahead backtest."""
         try:
-            # Step 1: Validate data
             self.validate_data()
-            
-            # Step 2: Detect missing candles
             missing = self.detect_missing_candles()
-            logger.info(f"Missing candles detected: {missing}")
-            
-            # Step 3: Calculate all indicators
             self.calculate_indicators()
-            
-            # Step 4: Generate signals
             signals = self.generate_signals()
-            
-            # Step 5: Initialize capital and daily tracking
+
+            signals_by_time = defaultdict(list)
+            for signal in signals:
+                signals_by_time[signal.timestamp].append(signal)
+
             capital = self.capital
             daily_stats = {
                 'realized_pnl_today': 0.0,
                 'unrealized_pnl_open': 0.0,
-                'net_pnl_today': 0.0,
-                'total_trades_today': 0,
+                'entries_today': 0,
+                'closed_trades_today': 0,
                 'winning_trades_today': 0,
                 'consecutive_losses': 0,
+                'last_trade_was_loss': False,
                 'net_exposure': 0.0,
             }
-            
-            # Track daily start date
-            if len(self.data) > 0:
-                self.daily_start_date = self.data.index[0].date()
-            
-            # Step 6: Process each bar
-            self.bar_index = 0
-            
-            # First, enter any signals from the first batch
-            # We'll process signals as we go through bars
-            
+            self.daily_start_date = self.data.index[0].date() if len(self.data) else None
+
+            pending_entries = []
+            used_signal_ids = set()
+
             for i in range(len(self.data)):
+                row = self.data.iloc[i]
                 bar = BarEvent(
                     timestamp=self.data.index[i],
-                    open_price=self.data.iloc[i]['open'],
-                    high=self.data.iloc[i]['high'],
-                    low=self.data.iloc[i]['low'],
-                    close=self.data.iloc[i]['close'],
-                    volume=self.data.iloc[i]['volume'],
-                    bar_index=i,
-                    total_bars=len(self.data)
-                )
-                
-                # Process exits for open trades first
-                if i > 0:  # Don't process exits on first bar
-                    self.process_bar_exits(bar, self.open_trades, capital, daily_stats)
-                
-                # Generate signals for this bar (only if we have sufficient history)
-                if i >= 50:  # Minimum history for indicators
-                    # Check if any signals are generated at this bar
-                    # (signals were generated upfront, we match them to bars)
-                    
-                    # Execute entry if we have untraded signals and capacity
-                    if len(self.open_trades) < self.risk_config.get('max_trades_per_day', 3):
-                        # Find signals matching this bar's timestamp
-                        for signal in signals:
-                            if hasattr(signal, 'timestamp') and signal.timestamp == bar.timestamp:
-                                # Execute trade
-                                trade = self.execute_trade(signal, capital, daily_stats)
-                                if trade is not None:
-                                    self.open_trades[trade['trade_id']] = trade
-                                    # Remove from signals list or mark as traded
-                                break
-                
-                # Update daily P&L summary
-                daily_stats['net_pnl_today'] = daily_stats.get('realized_pnl_today', 0) + \
-                    daily_stats.get('unrealized_pnl_open', 0)
-            
-            # Step 7: Close any remaining open trades at the end
-            # (In reality, would use last bar prices)
-            self._close_remaining_trades(capital, daily_stats)
-            
-            # Step 8: Calculate performance metrics
+                    open_price=row['open'], high=row['high'], low=row['low'],
+                    close=row['close'], volume=row['volume'],
+                    bar_index=i, total_bars=len(self.data))
+
+                bar_date = bar.timestamp.date()
+                if bar_date != self.daily_start_date:
+                    self.daily_start_date = bar_date
+                    daily_stats = {
+                        'realized_pnl_today': 0.0,
+                        'unrealized_pnl_open': 0.0,
+                        'entries_today': 0,
+                        'closed_trades_today': 0,
+                        'winning_trades_today': 0,
+                        'consecutive_losses': 0,
+                        'last_trade_was_loss': False,
+                        'net_exposure': 0.0,
+                    }
+
+                if i > 0:
+                    capital = self.process_bar_exits(
+                        bar, self.open_trades, capital, daily_stats)
+
+                # Pending signals are filled only when a later completed candle
+                # actually trades through the requested entry level.
+                still_pending = []
+                for pending in pending_entries:
+                    signal = pending['signal']
+                    age = i - pending['bar_index']
+                    if age <= 0 or age > self.entry_order_validity_bars:
+                        continue
+                    entry_price = signal.entry_price
+                    triggered = (bar.high >= entry_price if signal.direction == 'LONG'
+                                 else bar.low <= entry_price)
+                    if triggered:
+                        trade = self.execute_trade(
+                            signal, capital, daily_stats,
+                            bar_index=i, entry_price_override=entry_price)
+                        if trade is not None:
+                            used_signal_ids.add(id(signal))
+                            continue
+                    still_pending.append(pending)
+                pending_entries = still_pending
+
+                for signal in signals_by_time.get(bar.timestamp, []):
+                    if id(signal) not in used_signal_ids and signal.entry_price is not None:
+                        pending_entries.append({
+                            'signal': signal,
+                            'bar_index': i,
+                            'time': bar.timestamp,
+                        })
+
+                is_last_bar = i == len(self.data) - 1
+                next_is_new_day = (
+                    not is_last_bar
+                    and self.data.index[i + 1].date() != bar_date)
+                if is_last_bar or next_is_new_day:
+                    capital = self._close_trades_at_bar(
+                        bar, self.open_trades, capital, daily_stats, 'end_of_day')
+
+                daily_stats['net_pnl_today'] = (
+                    daily_stats.get('realized_pnl_today', 0.0)
+                    + daily_stats.get('unrealized_pnl_open', 0.0))
+
             metrics = self.calculate_metrics()
-            
+            source = self.data_source
+            if not source and 'data_source' in self.data.columns:
+                values = self.data['data_source'].dropna().astype(str).unique().tolist()
+                source = ','.join(values) if values else 'unknown'
+
+            dates = self.data.index
             return {
                 'success': True,
-                'metrics': metrics,
+                'metrics': self._json_safe(metrics),
+                'trades': [self._json_safe(dict(t)) for t in self.closed_trades],
                 'trade_count': len(self.closed_trades),
                 'signals_generated': self.signals_generated,
                 'trades_entered': len(self.closed_trades) + self.trades_rejected,
+                'trades_rejected': self.trades_rejected,
                 'data_quality': {
-                    'missing_candles': self.missing_candles,
+                    'missing_candles': missing,
                     'data_points': len(self.data),
-                }
+                    'data_source': source or 'unknown',
+                    'data_version': self.data_version,
+                    'start': dates[0].isoformat() if len(dates) else None,
+                    'end': dates[-1].isoformat() if len(dates) else None,
+                    'trading_days': int(dates.normalize().nunique()) if len(dates) else 0,
+                },
+                'config': self._config_snapshot(),
+                'run_id': self.run_id,
+                'run_timestamp': self.run_timestamp,
             }
-            
-        except Exception as e:
-            logger.error(f"Backtest failed: {e}", exc_info=True)
+
+        except Exception as exc:
+            logger.error(f"Backtest failed: {exc}", exc_info=True)
             return {
                 'success': False,
-                'error': str(e),
-                'metrics': {}
+                'error': str(exc),
+                'metrics': {},
+                'trades': [],
+                'run_id': self.run_id,
+                'run_timestamp': self.run_timestamp,
             }
-    
+
+    @staticmethod
+    def _json_safe(value):
+        """Convert numpy/pandas scalars into plain JSON-friendly values."""
+        if isinstance(value, dict):
+            return {str(key): BacktestEngine._json_safe(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [BacktestEngine._json_safe(item) for item in value]
+        if isinstance(value, np.integer):
+            return int(value)
+        if isinstance(value, np.floating):
+            return float(value)
+        if isinstance(value, (pd.Timestamp, datetime)):
+            return value.isoformat()
+        return value
+
+    def _config_snapshot(self):
+        """Return a JSON-serialisable snapshot of the effective configuration."""
+        snapshot = dict(self.config)
+        snapshot.update({
+            'capital': self.capital,
+            'lot_size': self.lot_size,
+            'lots': self.lots,
+            'position_sizing': self.position_sizing,
+            'risk_config': dict(self.risk_config),
+            'min_risk_reward': self.min_risk_reward,
+            'min_setup_score': self.min_setup_score,
+        })
+        return json.loads(json.dumps(snapshot, default=str))
+
     def _close_remaining_trades(self, capital, daily_stats):
-        """Close any remaining open trades at the end of data."""
-        for trade_id, trade in list(self.open_trades.items()):
-            # Close at the last available close price
-            if len(self.data) > 0:
-                last_close = self.data['close'].iloc[-1]
-                last_bar_index = len(self.data) - 1
-                
-                # Execute exit at last close
-                exit_fill = self.fill_model.fill_long_exit(last_close) if trade['direction'] == 'LONG' \
-                    else self.fill_model.fill_short_exit(last_close)
-                
-                pnl_result = self.fill_model.calculate_pnl(
-                    trade['direction'],
-                    trade['fill_price'],
-                    exit_fill['fill_price'],
-                    trade['quantity'],
-                    entry_fees=trade['entry_fees'],
-                    exit_fees=exit_fill['fees']
-                )
-                
-                trade['realized_pnl'] = pnl_result['net_pnl']
-                trade['exit_price'] = exit_fill['fill_price']
-                trade['exit_bar_index'] = last_bar_index
-                trade['exit_reason'] = 'end_of_data'
-                
-                capital += pnl_result['net_pnl']
-                daily_stats['realized_pnl_today'] = daily_stats.get('realized_pnl_today', 0) + pnl_result['net_pnl']
-                
-                # Add to closed trades
-                trade['exit_reason'] = 'end_of_data'
-                self.closed_trades.append(trade.copy())
-                
-                # Remove from open
-                del self.open_trades[trade_id]
-    
-    def calculate_metrics(self):
-        """Calculate comprehensive performance metrics."""
-        closed = self.closed_trades
-        
-        if not closed:
-            return {'total_trades': 0, 'message': 'No closed trades'}
-        
-        # Basic trade stats
-        total_trades = len(closed)
-        winning_trades = [t for t in closed if t['realized_pnl'] > 0]
-        losing_trades = [t for t in closed if t['realized_pnl'] < 0]
-        breakeven_trades = [t for t in closed if t['realized_pnl'] == 0]
-        
-        win_rate = len(winning_trades) / total_trades * 100 if total_trades > 0 else 0
-        lose_rate = len(losing_trades) / total_trades * 100 if total_trades > 0 else 0
-        
-        # P&L stats
-        total_gross_profit = sum(t['realized_pnl'] for t in winning_trades)
-        total_gross_loss = abs(sum(t['realized_pnl'] for t in losing_trades))
-        net_profit = sum(t['realized_pnl'] for t in closed)
-        
-        # Profit factor
-        profit_factor = total_gross_profit / total_gross_loss if total_gross_loss > 0 else float('inf')
-        
-        # Expectancy per trade
-        expectancy = net_profit / total_trades if total_trades > 0 else 0
-        
-        # Average win/loss
-        avg_win = total_gross_profit / len(winning_trades) if winning_trades else 0
-        avg_loss = total_gross_loss / len(losing_trades) if losing_trades else 0
-        
-        # Largest win/loss
-        largest_win = max([t['realized_pnl'] for t in winning_trades]) if winning_trades else 0
-        largest_loss = min([t['realized_pnl'] for t in losing_trades]) if losing_trades else 0
-        
-        # R multiple stats
-        r_multiples = []
-        for t in closed:
-            # Calculate R multiple
-            risk = abs(t.get('entry_price', 0) - t.get('initial_stop_loss', 0))
-            if risk > 0:
-                r_multiple = t['realized_pnl'] / risk
-                r_multiples.append(r_multiple)
-            else:
-                r_multiples.append(0)
-        
-        avg_r_multiple = sum(r_multiples) / len(r_multiples) if r_multiples else 0
-        
-        # Consecutive wins/losses
-        consecutive_wins = 0
-        consecutive_losses = 0
-        max_consecutive_wins = 0
-        max_consecutive_losses = 0
-        
-        current_wins = 0
-        current_losses = 0
-        
-        for t in closed:
-            if t['realized_pnl'] > 0:
-                current_wins += 1
-                current_losses = 0
-                consecutive_wins += 1
-                if current_wins > max_consecutive_wins:
-                    max_consecutive_wins = current_wins
-            elif t['realized_pnl'] < 0:
-                current_losses += 1
-                current_wins = 0
-                consecutive_losses += 1
-                if current_losses > max_consecutive_losses:
-                    max_consecutive_losses = current_losses
-            else:
-                current_wins = 0
-                current_losses = 0
-        
-        # Drawdown calculation
-        equity_curve = []
-        running_pnl = 0
-        max_equity = self.capital
-        max_drawdown = 0
-        max_drawdown_duration = 0
-        drawdown_duration = 0
-        
-        for t in closed:
-            running_pnl += t['realized_pnl']
-            equity = self.capital + running_pnl
-            equity_curve.append(equity)
-            
-            if equity < max_equity:
-                drawdown_duration += 1
-                drawdown = max_equity - equity
-                if drawdown > max_drawdown:
-                    max_drawdown = drawdown
-            else:
-                max_equity = equity
-                drawdown_duration = 0
-        
-        # Sharpe ratio (simplified)
-        # We need a series of returns; using monthly P&L would be better
-        # For now, use standard deviation of daily P&L
-        sharpe_ratio = 0  # Placeholder - requires proper return series
-        sortino_ratio = 0  # Placeholder
-        
-        # Monthly P&L (rough)
-        # Group trades by approximate month based on entry timestamp
-        monthly_pnl = {}
-        for t in closed:
-            # Get month from timestamp if available
+        """Backward-compatible wrapper; daily flattening now happens in run_backtest."""
+        if self.data.empty:
+            return capital
+        last_row = self.data.iloc[-1]
+        last_bar = BarEvent(
+            timestamp=self.data.index[-1],
+            open_price=last_row['open'], high=last_row['high'], low=last_row['low'],
+            close=last_row['close'], volume=last_row['volume'],
+            bar_index=len(self.data) - 1, total_bars=len(self.data))
+        return self._close_trades_at_bar(
+            last_bar, self.open_trades, capital, daily_stats, 'end_of_data')
+
+    @staticmethod
+    def _trade_time(trade, kind):
+        """Return a timezone-aware Timestamp for a trade's entry or exit."""
+        value = trade.get(kind)
+        if value is None:
+            value = trade.get('entry_bar_index' if kind == 'entry_time' else 'exit_bar_index')
+        if isinstance(value, pd.Timestamp):
+            return value
+        if isinstance(value, datetime):
+            return pd.Timestamp(value)
+        if isinstance(value, str):
             try:
-                entry_time = t.get('timestamp', datetime.now())
-                if hasattr(entry_time, 'strftime'):
-                    month_key = entry_time.strftime('%Y-%m')
-                else:
-                    month_key = str(entry_time)[:7] if isinstance(entry_time, str) else 'unknown'
-                monthly_pnl[month_key] = monthly_pnl.get(month_key, 0) + t['realized_pnl']
-            except:
-                monthly_pnl['unknown'] = monthly_pnl.get('unknown', 0) + t['realized_pnl']
-        
-        # Sortino ratio - downside deviation
-        downside_returns = [t['realized_pnl'] for t in closed if t['realized_pnl'] < 0]
-        sortino_ratio = 0  # Placeholder
-        
-        # Expected R calculation
-        expectancy_r = avg_r_multiple
-        
-        # Regime-wise stats (simplified)
-        regime_stats = {}
-        for regime in ['STRONG_BULLISH', 'BULLISH', 'STRONG_BEARISH', 'BEARISH', 'SIDEWAYS']:
-            regime_trades = [t for t in closed if t.get('regime') == regime]
-            if regime_trades:
-                regime_net = sum(t['realized_pnl'] for t in regime_trades)
-                regime_wins = len([t for t in regime_trades if t['realized_pnl'] > 0])
-                regime_regime_wr = regime_wins / len(regime_trades) * 100
-                regime_stats[regime] = {
-                    'trades': len(regime_trades),
-                    'win_rate': regime_regime_wr,
-                    'net_pnl': regime_net,
-                }
-        
-        # Setup-wise stats
-        setup_stats = {}
-        for setup in ['LIQUIDITY_SWEEP', 'BREAKOUT_RETEST', 'TREND_PULLBACK']:
-            setup_trades = [t for t in closed if t.get('setup_type') == setup]
-            if setup_trades:
-                setup_net = sum(t['realized_pnl'] for t in setup_trades)
-                setup_wins = len([t for t in setup_trades if t['realized_pnl'] > 0])
-                setup_wr = setup_wins / len(setup_trades) * 100
-                setup_stats[setup] = {
-                    'trades': len(setup_trades),
-                    'win_rate': setup_wr,
-                    'net_pnl': setup_net,
-                }
-        
-        # Time-of-day stats (rough)
-        hour_stats = {}
-        for t in closed:
-            try:
-                ts = t.get('timestamp', datetime.now())
-                if hasattr(ts, 'hour'):
-                    hour = ts.hour
-                    hour_stats[hour] = hour_stats.get(hour, 0) + t['realized_pnl']
-            except:
-                pass
-        
-        metrics = {
-            'total_trades': total_trades,
-            'winning_trades': len(winning_trades),
-            'losing_trades': len(losing_trades),
-            'breakeven_trades': len(breakeven_trades),
-            'win_rate': round(win_rate, 2),
-            'lose_rate': round(lose_rate, 2),
-            'profit_factor': round(profit_factor, 2),
-            'expectancy': round(expectancy, 2),
-            'average_win': round(avg_win, 2),
-            'average_loss': round(avg_loss, 2),
-            'largest_win': round(largest_win, 2),
-            'largest_loss': round(largest_loss, 2),
-            'max_drawdown': round(max_drawdown, 2),
-            'max_consecutive_wins': max_consecutive_wins,
-            'max_consecutive_losses': max_consecutive_losses,
-            'sharpe_ratio': round(sharpe_ratio, 2) if isinstance(sharpe_ratio, (int, float)) else sharpe_ratio,
-            'sortino_ratio': round(sortino_ratio, 2) if isinstance(sortino_ratio, (int, float)) else sortino_ratio,
-            'expectancy_r': round(expectancy_r, 2),
-            'equity_curve': equity_curve,
-            'monthly_pnl': monthly_pnl,
-            'regime_stats': regime_stats,
-            'setup_stats': setup_stats,
-            'hour_stats': {k: round(v, 2) for k, v in hour_stats.items()},
+                return pd.Timestamp(value)
+            except ValueError:
+                return pd.Timestamp.now(tz='Asia/Kolkata')
+        return pd.Timestamp.now(tz='Asia/Kolkata')
+
+    @staticmethod
+    def _group_stats(trades):
+        """Reusable win-rate/P&L summary for a group of trades."""
+        count = len(trades)
+        if not count:
+            return {
+                'trades': 0, 'winning_trades': 0, 'losing_trades': 0,
+                'win_rate': 0.0, 'net_pnl': 0.0, 'profit_factor': 0.0,
+                'expectancy': 0.0, 'average_win': 0.0, 'average_loss': 0.0,
+                'max_drawdown': 0.0,
+            }
+        wins = [t for t in trades if t['realized_pnl'] > 0]
+        losses = [t for t in trades if t['realized_pnl'] < 0]
+        # Gross figures are pre-cost P&L; net figures include fees/slippage.
+        gross_profit = sum(float(t.get('gross_pnl', 0.0)) for t in wins)
+        gross_loss = abs(sum(float(t.get('gross_pnl', 0.0)) for t in losses))
+        net = sum(t['realized_pnl'] for t in trades)
+        peak = 0.0
+        running = 0.0
+        drawdown = 0.0
+        for trade in sorted(trades, key=lambda t: BacktestEngine._trade_time(t, 'exit_time')):
+            running += trade['realized_pnl']
+            peak = max(peak, running)
+            drawdown = max(drawdown, peak - running)
+        return {
+            'trades': count,
+            'winning_trades': len(wins),
+            'losing_trades': len(losses),
+            'win_rate': round(len(wins) / count * 100, 2),
+            'net_pnl': round(net, 2),
+            'profit_factor': round(gross_profit / gross_loss, 2) if gross_loss else float('inf'),
+            'expectancy': round(net / count, 2),
+            'average_win': round(sum(t['realized_pnl'] for t in wins) / len(wins), 2)
+                           if wins else 0.0,
+            'average_loss': round(abs(sum(t['realized_pnl'] for t in losses)) / len(losses), 2)
+                            if losses else 0.0,
+            'max_drawdown': round(drawdown, 2),
         }
-        
-        return metrics
+
+    def calculate_metrics(self):
+        """Calculate every KPI and analytics series from closed trades only."""
+        closed = sorted(
+            self.closed_trades,
+            key=lambda t: self._trade_time(t, 'exit_time'))
+        if not closed:
+            return {
+                'total_trades': 0, 'message': 'No closed trades',
+                'net_profit': 0.0, 'return_pct': 0.0, 'ending_capital': self.capital,
+                'equity_curve': [], 'equity_curve_detailed': [],
+                'monthly_pnl': {}, 'setup_stats': {}, 'direction_stats': {},
+                'time_of_day_stats': {}, 'trade_r_multiples': [],
+                'total_costs': 0.0,
+            }
+
+        total_trades = len(closed)
+        wins = [t for t in closed if t['realized_pnl'] > 0]
+        losses = [t for t in closed if t['realized_pnl'] < 0]
+        breakeven = [t for t in closed if t['realized_pnl'] == 0]
+
+        # Gross profit/loss are before costs so they scale linearly with the
+        # selected quantity. Profit factor uses these gross amounts while
+        # expectancy and averages use realised (net) P&L.
+        gross_profit = sum(float(t.get('gross_pnl', 0.0)) for t in wins)
+        gross_loss = abs(sum(float(t.get('gross_pnl', 0.0)) for t in losses))
+        net_profit = sum(t['realized_pnl'] for t in closed)
+        total_costs = sum(t.get('total_costs', 0.0) for t in closed)
+        total_fees = sum(t.get('fees', 0.0) for t in closed)
+        total_slippage = sum(t.get('slippage', 0.0) for t in closed)
+
+        r_multiples = [
+            float(t.get('r_multiple', 0.0) or 0.0) for t in closed]
+        planned_rr = [
+            float(t.get('risk_reward', 0.0) or 0.0) for t in closed]
+
+        # Chronological equity / drawdown series.
+        equity_curve = []
+        equity_detail = []
+        running = self.capital
+        peak = self.capital
+        max_drawdown = 0.0
+        max_drawdown_pct = 0.0
+        for index, trade in enumerate(closed, start=1):
+            running += trade['realized_pnl']
+            peak = max(peak, running)
+            drawdown = peak - running
+            max_drawdown = max(max_drawdown, drawdown)
+            drawdown_pct = drawdown / peak * 100 if peak else 0.0
+            max_drawdown_pct = max(max_drawdown_pct, drawdown_pct)
+            exit_time = self._trade_time(trade, 'exit_time')
+            equity_curve.append(round(running, 2))
+            equity_detail.append({
+                'trade_number': index,
+                'time': exit_time.isoformat(),
+                'daily_pnl': round(trade['realized_pnl'], 2),
+                'cumulative_pnl': round(running - self.capital, 2),
+                'equity': round(running, 2),
+                'drawdown': round(drawdown, 2),
+                'drawdown_pct': round(drawdown_pct, 4),
+            })
+
+        # Daily returns drive Sharpe/Sortino (annualised with 252 sessions).
+        daily_pnl = defaultdict(float)
+        for trade in closed:
+            day = self._trade_time(trade, 'exit_time').date()
+            daily_pnl[day] += trade['realized_pnl']
+        daily_returns = np.array(
+            [value / self.capital for value in daily_pnl.values()], dtype=float)
+        if len(daily_returns) > 1 and np.std(daily_returns, ddof=1) > 0:
+            sharpe = float(np.mean(daily_returns) / np.std(daily_returns, ddof=1)
+                           * np.sqrt(252))
+        else:
+            sharpe = 0.0
+        downside = daily_returns[daily_returns < 0]
+        downside_dev = float(np.sqrt(np.mean(np.square(downside)))) if len(downside) else 0.0
+        if len(daily_returns) > 0 and downside_dev > 0:
+            sortino = float(np.mean(daily_returns) / downside_dev * np.sqrt(252))
+        else:
+            sortino = 0.0
+
+        monthly = defaultdict(lambda: {'net_pnl': 0.0, 'trades': 0})
+        setups = defaultdict(list)
+        directions = defaultdict(list)
+        regimes = defaultdict(list)
+        time_buckets = defaultdict(list)
+        hour_stats = defaultdict(float)
+
+        for trade in closed:
+            exit_time = self._trade_time(trade, 'exit_time')
+            month = exit_time.strftime('%Y-%m')
+            monthly[month]['net_pnl'] += trade['realized_pnl']
+            monthly[month]['trades'] += 1
+            setups[str(trade.get('setup_type', 'UNKNOWN'))].append(trade)
+            directions[str(trade.get('direction', 'UNKNOWN'))].append(trade)
+            regimes[str(trade.get('regime', 'UNKNOWN'))].append(trade)
+            hour_stats[int(exit_time.hour)] += trade['realized_pnl']
+            bucket = self._time_bucket(exit_time)
+            time_buckets[bucket].append(trade)
+
+        monthly_pnl = {
+            month: {
+                'net_pnl': round(values['net_pnl'], 2),
+                'trades': values['trades'],
+                'return_pct': round(values['net_pnl'] / self.capital * 100, 4),
+            }
+            for month, values in sorted(monthly.items())
+        }
+
+        return {
+            'total_trades': total_trades,
+            'winning_trades': len(wins),
+            'losing_trades': len(losses),
+            'breakeven_trades': len(breakeven),
+            'win_rate': round(len(wins) / total_trades * 100, 2),
+            'lose_rate': round(len(losses) / total_trades * 100, 2),
+            'profit_factor': round(gross_profit / gross_loss, 2) if gross_loss else float('inf'),
+            'expectancy': round(net_profit / total_trades, 2),
+            'expectancy_r': round(float(np.mean(r_multiples)), 3),
+            'average_r': round(float(np.mean(r_multiples)), 3),
+            'cumulative_r': round(float(np.sum(r_multiples)), 3),
+            'average_rr': round(float(np.mean(planned_rr)), 2),
+            'average_win': round(sum(t['realized_pnl'] for t in wins) / len(wins), 2)
+                           if wins else 0.0,
+            'average_loss': round(abs(sum(t['realized_pnl'] for t in losses)) / len(losses), 2)
+                            if losses else 0.0,
+            'largest_win': round(max((t['realized_pnl'] for t in wins), default=0.0), 2),
+            'largest_loss': round(min((t['realized_pnl'] for t in losses), default=0.0), 2),
+            'net_profit': round(net_profit, 2),
+            'return_pct': round(net_profit / self.capital * 100, 4),
+            'ending_capital': round(self.capital + net_profit, 2),
+            'starting_capital': round(self.capital, 2),
+            'total_costs': round(total_costs, 2),
+            'total_fees': round(total_fees, 2),
+            'total_slippage': round(total_slippage, 2),
+            'gross_profit': round(gross_profit, 2),
+            'gross_loss': round(gross_loss, 2),
+            'max_drawdown': round(max_drawdown, 2),
+            'max_drawdown_pct': round(max_drawdown_pct, 4),
+            'sharpe_ratio': round(sharpe, 3),
+            'sortino_ratio': round(sortino, 3),
+            'max_consecutive_wins': self._max_streak(closed, winning=True),
+            'max_consecutive_losses': self._max_streak(closed, winning=False),
+            'equity_curve': equity_curve,
+            'equity_curve_detailed': equity_detail,
+            'monthly_pnl': monthly_pnl,
+            'setup_stats': {key: self._group_stats(value) for key, value in setups.items()},
+            'direction_stats': {key: self._group_stats(value) for key, value in directions.items()},
+            'regime_stats': {key: self._group_stats(value) for key, value in regimes.items()},
+            'time_of_day_stats': {key: self._group_stats(value) for key, value in time_buckets.items()},
+            'hour_stats': {key: round(value, 2) for key, value in sorted(hour_stats.items())},
+            'trade_r_multiples': [round(value, 3) for value in r_multiples],
+        }
+
+    @staticmethod
+    def _max_streak(trades, winning):
+        best = current = 0
+        for trade in trades:
+            is_win = trade['realized_pnl'] > 0
+            if is_win == winning:
+                current += 1
+                best = max(best, current)
+            else:
+                current = 0
+        return best
+
+    @staticmethod
+    def _time_bucket(timestamp):
+        hour = timestamp.hour + timestamp.minute / 60.0
+        buckets = [
+            ('09:15-10:00', 9.25, 10.0),
+            ('10:00-11:00', 10.0, 11.0),
+            ('11:00-12:00', 11.0, 12.0),
+            ('12:00-13:00', 12.0, 13.0),
+            ('13:00-14:00', 13.0, 14.0),
+            ('14:00-15:15', 14.0, 15.25),
+        ]
+        for label, start, end in buckets:
+            if start <= hour < end:
+                return label
+        return 'Outside session'

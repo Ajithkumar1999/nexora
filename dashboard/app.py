@@ -300,6 +300,9 @@ def load_demo_data(st_session):
         data.columns = [col.lower() for col in data.columns]
         st_session.current_data = data
         st_session.data_loaded = True
+        st_session.data_source = 'DEMO DATA (synthetic)'
+        st_session.data_version = (
+            f"{DEMO_DATA_PATH.name}:{int(DEMO_DATA_PATH.stat().st_mtime)}")
         st.success(f"Loaded demo data: {len(data)} candles from {DEMO_DATA_PATH.name}")
         st.info("⚠️ This is labeled DEMO data. Do not present as real NIFTY data.")
     else:
@@ -339,6 +342,9 @@ def load_real_data(st_session):
                 if is_valid:
                     st_session.current_data = data
                     st_session.data_loaded = True
+                    st_session.data_source = 'yfinance ^NSEI 5m (real market data)'
+                    st_session.data_version = (
+                        f"{len(data)} candles through {data.index[-1].isoformat()}")
                     st.success(f"Successfully loaded {len(data)} NIFTY 5-minute candles")
                     st.info(f"Data quality: {message}")
                 else:
@@ -350,6 +356,9 @@ def load_real_data(st_session):
                         demo_data.columns = [col.lower() for col in demo_data.columns]
                         st_session.current_data = demo_data
                         st_session.data_loaded = True
+                        st_session.data_source = 'DEMO DATA (synthetic)'
+                        st_session.data_version = (
+                            f"{DEMO_DATA_PATH.name}:{int(DEMO_DATA_PATH.stat().st_mtime)}")
                         st.warning("Fallback to demo data")
             else:
                 st.error("No data fetched from yfinance")
@@ -360,6 +369,9 @@ def load_real_data(st_session):
                     demo_data.columns = [col.lower() for col in demo_data.columns]
                     st_session.current_data = demo_data
                     st_session.data_loaded = True
+                    st_session.data_source = 'DEMO DATA (synthetic)'
+                    st_session.data_version = (
+                        f"{DEMO_DATA_PATH.name}:{int(DEMO_DATA_PATH.stat().st_mtime)}")
                     st.warning("Fallback to demo data due to no yfinance data")
         
         except Exception as e:
@@ -371,6 +383,9 @@ def load_real_data(st_session):
                 demo_data.columns = [col.lower() for col in demo_data.columns]
                 st_session.current_data = demo_data
                 st_session.data_loaded = True
+                st_session.data_source = 'DEMO DATA (synthetic)'
+                st_session.data_version = (
+                    f"{DEMO_DATA_PATH.name}:{int(DEMO_DATA_PATH.stat().st_mtime)}")
                 st.warning(f"Fallback to demo data: {e}")
 
 
@@ -507,7 +522,7 @@ def render_daily_context_panel():
         title='Daily close with trend context',
         xaxis_title='Date', yaxis_title='NIFTY 50',
         hovermode='x unified', template='plotly_white', height=360)
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width='stretch')
 
     st.info(
         'Use this only for daily bias and volatility context. Do not use it to '
@@ -747,413 +762,236 @@ def live_view_page(capital):
         showlegend=True
     )
     
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, width='stretch')
 
 
 def backtest_view_page(capital):
-    """Page 2: Backtesting View."""
-    st.header("Historical Backtesting")
-    
-    if st_session.current_data is None:
-        st.info("Please load data first.")
-        if st.button("Load Demo Data"):
-            load_demo_data(st.session_state)
-            st.rerun()
-        return
-    
-    data = st_session.current_data
-    
-    # Period selection
-    st.subheader("Backtest Period")
-    col1, col2, col3 = st.columns(3)
-    
-    with col1:
-        if st.button("1 Month", use_container_width=True):
-            st.session_state.selected_period = '1M'
-        if st.session_state.selected_period == '1M':
-            st.success("1 Month selected")
-    
-    with col2:
-        if st.button("3 Months", use_container_width=True):
-            st.session_state.selected_period = '3M'
-        if st.session_state.selected_period == '3M':
-            st.success("3 Months selected")
-    
-    with col3:
-        if st.button("6 Months", use_container_width=True):
-            st.session_state.selected_period = '6M'
-        if st.session_state.selected_period == '6M':
-            st.success("6 Months selected")
-    
-    # 1 Year button in its own column
-    c4, c5 = st.columns(2)
-    with c4:
-        if st.button("1 Year", use_container_width=True):
-            st.session_state.selected_period = '1Y'
-        if st.session_state.selected_period == '1Y':
-            st.success("1 Year selected")
-    
-    with c5:
-        if st.button("Custom", use_container_width=True):
-            st.session_state.selected_period = 'custom'
-    
-    # Custom date range
-    if st.session_state.selected_period == 'custom':
-        col_custom1, col_custom2 = st.columns(2)
-        with col_custom1:
-            custom_start = st.date_input("Start date", value=pd.Timestamp("2024-01-01"))
-        with col_custom2:
-            custom_end = st.date_input("End date", value=pd.Timestamp("2024-12-31"))
-        
-        if st.button("Run Custom Backtest"):
-            with st.spinner("Running backtest..."):
-                # Filter data to custom range
-                mask = (data.index >= pd.Timestamp(custom_start)) & (data.index <= pd.Timestamp(custom_end))
-                period_data = data[mask].copy()
-                
-                if len(period_data) > 0:
-                    run_backtest_period(period_data, capital, 'custom', st_session)
-                else:
-                    st.error("No data available for the selected custom date range")
-                    st.session_state.selected_period = '1Y'
-    
-    # Preset periods comparison
-    if st.session_state.selected_period in ['1M', '3M', '6M', '1Y']:
-        run_preset_backtest(st_session.selected_period, capital, st_session)
-    
-    # Comparison table
-    st.subheader("Period Comparison")
-    
-    if st_session.backtest_results:
-        # Build comparison table
-        results = st_session.backtest_results
-        
-        comparison_data = {}
-        for period, result in results.items():
-            metrics = result.get('metrics', {})
-            comparison_data[period] = {
-                'Total Trades': metrics.get('total_trades', 0),
-                'Win Rate': metrics.get('win_rate', 0),
-                'Net P&L': metrics.get('net_profit', 0),
-                'Profit Factor': metrics.get('profit_factor', 0),
-                'Max Drawdown': metrics.get('max_drawdown', 0),
-                'Sharpe Ratio': metrics.get('sharpe_ratio', 0),
-                'Expectancy': metrics.get('expectancy', 0),
-            }
-        
-        if comparison_data:
-            comp_df = pd.DataFrame(comparison_data).T
-            st.dataframe(comp_df.style.format("{:.2f}", subset=['Net P&L', 'Profit Factor', 'Sharpe Ratio', 'Expectancy']))
-        
-        # Equity curve comparison
-        st.subheader("Equity Curves Comparison")
-        
-        fig = go.Figure()
-        colors = {'1M': 'red', '3M': 'orange', '6M': 'blue', '1Y': 'green'}
-        
-        for period, result in results.items():
-            metrics = result.get('metrics', {})
-            # Calculate equity curve
-            total_trades = metrics.get('total_trades', 0)
-            if total_trades > 0:
-                # Simplified equity: starting capital + cumulative P&L
-                # In reality, we'd have the full trade list
-                pnl = metrics.get('net_profit', 0)
-                equity = [capital + i * pnl / total_trades for i in range(total_trades + 1)]
-                fig.add_trace(go.Scatter(
-                    y=equity,
-                    name=f"{period} (₹{pnl:,.0f})",
-                    line=dict(color=colors.get(period, 'gray'))
-                ))
-        
-        fig.update_layout(
-            title="Equity Curve Comparison Across Periods",
-            yaxis_title="Portfolio Value (₹)",
-            height=400,
-            hovermode='x'
-        )
-        
-        st.plotly_chart(fig, use_container_width=True)
-    
-    # Run backtest button for selected period
-    if st.button(f"Run {st.session_state.selected_period} Backtest", type="primary"):
-        if st_session.selected_period == 'custom':
-            st.error("Custom backtest - please set start/end dates")
-        else:
-            with st.spinner(f"Running {st_session.selected_period} backtest..."):
-                run_preset_backtest(st_session.selected_period, capital, st_session)
-            st.rerun()
+    """Page 2: render the dedicated real-results Backtest module."""
+    from dashboard.backtest_ui import render_backtest_page
 
-
-def run_preset_backtest(period_str, capital, st_session):
-    """Run backtest for a preset period."""
-    data = st_session.current_data
-    
-    # Get period dates
-    from datetime import timedelta
-    
-    # Calculate end date - use latest data date
-    end_date = data.index[-1]
-    
-    # Calculate start date based on period
-    period_months = {'1M': 1, '3M': 3, '6M': 6, '1Y': 12}
-    months = period_months.get(period_str, 12)
-    
-    # Go back months months from end
-    start_year = end_date.year
-    start_month = end_date.month - months
-    
-    while start_month <= 0:
-        start_month += 12
-        start_year -= 1
-    
-    start_date = pd.Timestamp(start_year, start_month, 1)
-    
-    # Filter data
-    mask = (data.index >= start_date) & (data.index <= end_date)
-    period_data = data[mask].copy()
-    
-    if len(period_data) > 0:
-        run_backtest_period(period_data, capital, period_str, st_session)
-    else:
-        st.error(f"No data available for {period_str}")
-
-
-def run_backtest_period(period_data, capital, period_str, st_session):
-    """Run backtest on period data and store results."""
-    import warnings
-    warnings.filterwarnings('ignore')
-    
-    try:
-        # Configure backtest
-        from backtesting.engine import BacktestEngine
-        
-        # Prepare risk config
-        risk_config = st_session.get('risk_config', {
-            'risk_per_trade': 0.005,
-            'daily_loss_limit': 0.01,
-            'max_trades_per_day': 3,
-            'min_risk_reward': 1.5
-        })
-        
-        # Create backtest engine
-        bt_engine = BacktestEngine(
-            data=period_data,
-            config={},
-            risk_config=risk_config,
-            capital=capital,
-            fill_model_mode='conservative',
-        )
-        
-        # Run backtest
-        result = bt_engine.run_backtest()
-        
-        # Store result
-        if 'success' in result and result['success']:
-            st_session.backtest_results[period_str] = result
-            st.success(f"{period_str} backtest complete: "
-                        f"{result['metrics'].get('total_trades', 0)} trades, "
-                        f"Net P&L: ₹{result['metrics'].get('net_profit', 0):,.2f}")
-        else:
-            st.error(f"{period_str} backtest failed: {result.get('error', 'Unknown error')}")
-    
-    except Exception as e:
-        st.error(f"Backtest error: {e}")
-        import traceback
-        st.error(traceback.format_exc())
+    render_backtest_page(capital)
 
 
 def comparison_view_page(capital):
-    """Page 3: Strategy Comparison."""
+    """Compare only completed backtests; never display simulated results."""
     st.header("Strategy Comparison")
-    
-    if not st_session.backtest_results:
-        st.info("Run backtests first (Page 2) to enable comparison.")
-        if st.button("Run Backtest First"):
+    results = st.session_state.get('backtest_results') or {}
+    experiments = st.session_state.get('backtest_experiments') or []
+    completed = [record for record in experiments
+                 if record.get('result', {}).get('success')]
+
+    if not completed:
+        st.info("Run one or more backtests first to enable comparison.")
+        if st.button("Run Backtest First", key="comparison_run_first"):
             st.session_state.selected_period = '1Y'
             st.rerun()
         return
-    
-    st.subheader("Compare Strategy Configurations")
-    
-    # Setup type comparison
-    st.caption("Setup Type Performance")
-    
-    # Get all trade data from backtests
-    setup_performance = {}
-    
-    for period, result in st_session.backtest_results.items():
-        metrics = result.get('metrics', {})
-        # We'll use simplified per-setup analysis
-        # In a full implementation, we'd track setup types per trade
-        setup_performance[period] = {
-            'total_trades': metrics.get('total_trades', 0),
-            'win_rate': metrics.get('win_rate', 0),
-            'net_pnl': metrics.get('net_profit', 0),
-        }
-    
-    # Display what we have
-    if setup_performance:
-        setup_df = pd.DataFrame(setup_performance).T
-        st.dataframe(setup_df.style.format("{:.2f}", subset=['net_pnl', 'win_rate']))
-    
-    # SL method comparison (simulated)
-    st.caption("Stop-Loss Method Impact (simulated)")
-    
-    sl_methods = ['Structure', 'ATR', 'Setup-specific']
-    
-    # Create mock comparison data for demonstration
-    comparison_data = {}
-    for sl_method in sl_methods:
-        comparison_data[sl_method] = {
-            'Total Trades': np.random.randint(15, 40),
-            'Win Rate': round(np.random.uniform(45, 65), 1),
-            'Profit Factor': round(np.random.uniform(1.2, 2.5), 2),
-            'Net P&L': round(np.random.uniform(-5000, 15000), 2),
-        }
-    
-    sl_df = pd.DataFrame(comparison_data).T
-    st.dataframe(sl_df.style.format("{:.2f}", subset=['Net P&L', 'Profit Factor']))
-    
-    # Trailing stop comparison
-    st.caption("Trailing Stop Method Impact")
-    
-    trailing_methods = ['Breakeven', 'ATR', 'Swing', 'Hybrid']
-    
-    td_data = {}
-    for method in trailing_methods:
-        td_data[method] = {
-            'Trades': np.random.randint(20, 50),
-            'Net P&L': round(np.random.uniform(-3000, 12000), 2),
-            'Max Drawdown': round(np.random.uniform(500, 5000), 2),
-            'Sharpe': round(np.random.uniform(0.5, 2.0), 2),
-        }
-    
-    td_df = pd.DataFrame(td_data).T
-    st.dataframe(td_df.style.format("{:.2f}", subset=['Net P&L', 'Max Drawdown', 'Sharpe']))
-    
-    # Target mode comparison
-    st.caption("Target Mode Comparison")
-    
-    target_modes = ['Fixed R', 'Structure', 'Hybrid']
-    
-    target_data = {}
-    for mode in target_modes:
-        target_data[mode] = {
-            'Trades': np.random.randint(20, 50),
-            'Net P&L': round(np.random.uniform(-2000, 10000), 2),
-            'Avg R Multiple': round(np.random.uniform(0.5, 3.0), 2),
-            'Win Rate': round(np.random.uniform(45, 60), 1),
-        }
-    
-    target_df = pd.DataFrame(target_data).T
-    st.dataframe(target_df.style.format("{:.2f}", subset=['Avg R Multiple', 'Win Rate']))
+
+    st.caption(
+        f"{len(completed)} completed backtest run(s) available for comparison. "
+        "Every row below is derived from a real engine run."
+    )
+
+    st.subheader("Completed backtest runs")
+    rows = []
+    for record in completed:
+        metrics = record['result'].get('metrics', {})
+        config = record.get('config', {})
+        rows.append({
+            'Run ID': record['id'],
+            'Period': record.get('period_name', ''),
+            'Strategy': ', '.join(config.get('strategies') or []) or 'all',
+            'Lots': config.get('lots', 1),
+            'Lot size': config.get('lot_size', 25),
+            'Trades': metrics.get('total_trades', 0),
+            'Net P&L': metrics.get('net_profit', 0.0),
+            'Win Rate': metrics.get('win_rate', 0.0),
+        })
+    st.dataframe(
+        pd.DataFrame(rows),
+        hide_index=True,
+        width='stretch',
+        column_config={
+            'Net P&L': st.column_config.NumberColumn('Net P&L', format='₹%.2f'),
+            'Win Rate': st.column_config.NumberColumn('Win Rate', format='%.2f%%'),
+        },
+    )
+
+    st.subheader("Period comparison")
+    from backtesting.analytics import build_comparison_table
+    comparison = build_comparison_table(results)
+    if comparison.empty:
+        st.info("No completed period results are available yet.")
+    else:
+        st.dataframe(comparison, width='stretch')
+
+    st.subheader("Performance by setup type")
+    active_id = st.session_state.get('bt_active_run_id')
+    active = next((record for record in completed if record['id'] == active_id), completed[0])
+    trades = active['result'].get('trades') or []
+    from backtesting.analytics import build_setup_stats
+    setup_stats = build_setup_stats(trades, active.get('capital', capital))
+    if setup_stats.empty:
+        st.info("The selected run produced no trades to analyse by setup type.")
+    else:
+        st.dataframe(setup_stats, hide_index=True, width='stretch')
+
+    st.subheader("Configuration variants actually tested")
+    st.caption(
+        "These tables show real runs only. A method appears only if a backtest "
+        "with that exact setting has been completed; no simulated comparisons "
+        "are generated."
+    )
+    variant_groups = [
+        ('SL method', 'sl_method'),
+        ('Target mode', 'target_mode'),
+        ('Trailing mode', 'trailing_mode'),
+    ]
+    for title, config_key in variant_groups:
+        st.markdown(f"**{title}**")
+        variant_rows = []
+        for record in completed:
+            config = record.get('config', {})
+            value = config.get(config_key)
+            if not value:
+                continue
+            metrics = record['result'].get('metrics', {})
+            variant_rows.append({
+                'Method': str(value),
+                'Run ID': record['id'],
+                'Period': record.get('period_name', ''),
+                'Trades': metrics.get('total_trades', 0),
+                'Win Rate': metrics.get('win_rate', 0.0),
+                'Net P&L': metrics.get('net_profit', 0.0),
+                'Profit Factor': metrics.get('profit_factor', 0.0),
+            })
+        if variant_rows:
+            st.dataframe(
+                pd.DataFrame(variant_rows),
+                hide_index=True,
+                width='stretch',
+                column_config={
+                    'Net P&L': st.column_config.NumberColumn('Net P&L', format='₹%.2f'),
+                    'Win Rate': st.column_config.NumberColumn('Win Rate', format='%.2f%%'),
+                    'Profit Factor': st.column_config.NumberColumn(
+                        'Profit Factor', format='%.2f'),
+                },
+            )
+        else:
+            st.info(f"No completed runs record a {title.lower()} value.")
 
 
 def journal_view_page():
-    """Page 4: Trade Journal."""
+    """Trade journal built exclusively from completed backtest trades."""
     st.header("Trade Journal")
-    
-    # Load trade data from backtest results
-    all_trades = []
-    
-    for result in st_session.backtest_results.values():
-        metrics = result.get('metrics', {})
-        total = metrics.get('total_trades', 0)
-        # We need actual trade data - for now, generate summary
-        # In production, we'd store trade list in the backtest result
-        if total > 0:
-            # Create sample trade entries for demonstration
-            for i in range(min(total, 50)):  # Limit display to 50
-                import random
-                pnl = round(random.uniform(-500, 500), 2)
-                all_trades.append({
-                    'trade_id': f"T{ i + 1:03d}",
-                    'direction': random.choice(['LONG', 'SHORT']),
-                    'setup_type': random.choice(['Liquidity Sweep', 'Breakout Retest', 'Trend Pullback']),
-                    'market_regime': random.choice(['STRONG_BULLISH', 'BULLISH', 'STRONG_BEARISH', 'BEARISH', 'SIDEWAYS']),
-                    'entry_price': round(random.uniform(18000, 24000), 2),
-                    'exit_price': round(random.uniform(18000, 24000), 2),
-                    'realized_pnl': pnl,
-                    'risk_reward': round(random.uniform(0.8, 3.5), 2),
-                    'exit_reason': random.choice(['Target 1', 'Stop Loss', 'Trailing SL', 'End of Data']),
-                    'entry_time': f"{(pd.Timestamp('2024-01-01') + pd.Timedelta(hours=random.randint(9, 14))).strftime('%H:%M')}",
-                })
-    
-    if not all_trades:
-        st.info("No trade data available. Run a backtest first to populate the journal.")
-        if st.button("Run Backtest to Generate Journal"):
+    experiments = st.session_state.get('backtest_experiments') or []
+    completed = [record for record in experiments
+                 if record.get('result', {}).get('success')
+                 and record['result'].get('trades')]
+
+    if not completed:
+        st.info("No trade data is available. Run a backtest first to populate the journal.")
+        if st.button("Run Backtest to Generate Journal", key="journal_run_first"):
             st.session_state.selected_period = '1Y'
             st.rerun()
         return
-    
-    df = pd.DataFrame(all_trades)
-    
-    # Summary metrics
+
+    from backtesting.analytics import trades_to_frame
+    options = {f"{record['id']} · {record.get('period_name', '')}": record
+               for record in completed}
+    selected_label = st.selectbox('Backtest run', options=list(options),
+                                  key='journal_run_select')
+    record = options[selected_label]
+    frame = trades_to_frame(record['result']['trades'], record.get('capital', 0.0))
+    if frame.empty:
+        st.info("This completed run produced no trades.")
+        return
+
+    source = str((record.get('config') or {}).get('data_source') or 'unknown')
+    st.caption(
+        f"Run `{record['id']}` · {record.get('period_name', '')} · "
+        f"{len(frame)} completed trades · data source: {source}"
+    )
+    if 'demo' in source.lower():
+        st.warning('DEMO DATA (synthetic) — journal entries are illustrative only.')
+
     col1, col2, col3, col4 = st.columns(4)
-    
-    with col1:
-        st.metric("Total Trades", len(df))
-    
-    with col2:
-        wins = len(df[df['realized_pnl'] > 0])
-        st.metric("Winning Trades", wins)
-    
-    with col3:
-        losses = len(df[df['realized_pnl'] < 0])
-        st.metric("Losing Trades", losses)
-    
-    with col4:
-        win_rate = len(df[df['realized_pnl'] > 0]) / len(df) * 100 if len(df) > 0 else 0
-        st.metric("Win Rate", f"{win_rate:.1f}%")
-    
-    # Trade list
-    st.subheader("Trade List")
-    
-    # Format display
-    display_df = df[['trade_id', 'direction', 'setup_type', 'market_regime', 
-                     'entry_time', 'entry_price', 'exit_price', 'realized_pnl', 
-                     'risk_reward', 'exit_reason']].copy()
-    display_df['realized_pnl'] = display_df['realized_pnl'].apply(lambda x: f"₹{x:+.2f}")
-    display_df['risk_reward'] = display_df['risk_reward'].apply(lambda x: f"R:{x:.2f}")
-    
-    st.dataframe(display_df, use_container_width=True, height=400)
-    
-    # Analysis
-    if st.button("Analyze Journal"):
-        with st.spinner("Analyzing trade journal..."):
-            from ai.journal_agent import JournalAnalysisAgent
-            
-            agent = JournalAnalysisAgent()
-            analysis = agent.analyze(df)
-            
-            # Display insights
-            st.subheader("Key Insights")
-            for insight in analysis.get('insights', []):
+    wins = int((frame['outcome'] == 'Win').sum())
+    losses = int((frame['outcome'] == 'Loss').sum())
+    col1.metric("Total Trades", len(frame))
+    col2.metric("Winning Trades", wins)
+    col3.metric("Losing Trades", losses)
+    col4.metric("Win Rate", f"{wins / len(frame) * 100:.1f}%")
+
+    display = pd.DataFrame({
+        'Trade #': frame['trade_number'],
+        'Entry time': frame['entry_time'],
+        'Exit time': frame['exit_time'],
+        'Strategy': frame['strategy'],
+        'Direction': frame['direction'],
+        'Entry price': frame['entry_price'],
+        'Exit price': frame['exit_price'],
+        'Lots': frame['lots'],
+        'Quantity': frame['quantity'],
+        'Initial SL': frame['initial_stop_loss'],
+        'Final SL': frame['final_stop'],
+        'Target': frame['target'],
+        'Exit reason': frame['exit_reason'],
+        'Gross P&L': frame['gross_pnl'],
+        'Costs': frame['costs'],
+        'Net P&L': frame['net_pnl'],
+        'R multiple': frame['r_multiple'],
+        'AI score': frame['ai_score'],
+    })
+    st.subheader("Trade list")
+    st.dataframe(
+        display,
+        hide_index=True,
+        width='stretch',
+        height=420,
+        column_config={
+            'Gross P&L': st.column_config.NumberColumn('Gross P&L', format='₹%.2f'),
+            'Costs': st.column_config.NumberColumn('Costs', format='₹%.2f'),
+            'Net P&L': st.column_config.NumberColumn('Net P&L', format='₹%.2f'),
+            'Entry price': st.column_config.NumberColumn('Entry price', format='%.2f'),
+            'Exit price': st.column_config.NumberColumn('Exit price', format='%.2f'),
+            'Initial SL': st.column_config.NumberColumn('Initial SL', format='%.2f'),
+            'Final SL': st.column_config.NumberColumn('Final SL', format='%.2f'),
+            'Target': st.column_config.NumberColumn('Target', format='%.2f'),
+            'R multiple': st.column_config.NumberColumn('R multiple', format='%.2f'),
+            'AI score': st.column_config.NumberColumn('AI score', format='%.0f'),
+        },
+    )
+
+    if st.button("Analyze Journal", key="journal_analyze"):
+        agent = JournalAnalysisAgent()
+        analysis = agent.analyze(record['result']['trades'])
+        if analysis.get('error'):
+            st.warning(analysis['error'])
+            return
+        st.subheader("Key insights")
+        insights = analysis.get('insights') or []
+        if insights:
+            for insight in insights:
                 st.info(insight)
-            
-            # Setup analysis
-            if analysis.get('setup_analysis'):
-                st.subheader("Performance by Setup Type")
-                for setup, data in analysis['setup_analysis'].items():
-                    with st.expander(f"{setup}: {data['trades']} trades, {data['win_rate']}% win rate"):
-                        st.write(f"Net P&L: ₹{data['net_pnl']:.2f}")
-                        st.write(f"Average Win: need trade data for exact avg")
-                        st.write(f"Average Loss: need trade data for exact avg")
-            
-            # Regime analysis
-            if analysis.get('regime_analysis'):
-                st.subheader("Performance by Market Regime")
-                for regime, data in analysis['regime_analysis'].items():
-                    with st.expander(f"{regime}: {data['trades']} trades, {data['win_rate']}% win rate"):
-                        st.write(f"Net P&L: ₹{data['net_pnl']:.2f}")
-            
-            # Direction analysis
-            if analysis.get('direction_analysis'):
-                st.subheader("Performance by Direction")
-                for direction, data in analysis['direction_analysis'].items():
-                    with st.expander(f"{direction}: {data['trades']} trades, {data['win_rate']}% win rate"):
-                        st.write(f"Net P&L: ₹{data['net_pnl']:.2f}")
+        else:
+            st.caption("No statistically meaningful insight thresholds were reached.")
+
+        for title, key, detail_key in (
+            ('Performance by setup type', 'setup_analysis', 'net_pnl'),
+            ('Performance by market regime', 'regime_analysis', 'net_pnl'),
+            ('Performance by direction', 'direction_analysis', 'net_pnl'),
+            ('Performance by exit reason', 'exit_analysis', 'net_pnl'),
+        ):
+            values = analysis.get(key) or {}
+            if not values:
+                continue
+            st.subheader(title)
+            for label, data in values.items():
+                st.write(
+                    f"**{label}**: {data['trades']} trades · "
+                    f"{data['win_rate']}% win rate · ₹{data[detail_key]:,.2f} net P&L"
+                )
 
 
 def risk_view_page():

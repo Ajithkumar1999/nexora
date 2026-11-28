@@ -1,29 +1,50 @@
-# Backtest Configuration
+# Backtest defaults used by the dedicated Backtest page.
+# Trading parameters are loaded from config/risk.yaml and config/strategy.yaml.
+
 default_capital: 100000.0
-default_risk_per_trade: 0.005
-default_daily_loss_limit: 0.01
-default_max_trades_per_day: 3
+default_lots: 1
+lots_options: [1, 2, 3, 5, 10, 15, 20]
+default_lot_size: 25
 
-# Date range presets
-period_1m: "1M"
-period_3m: "3M"
-period_6m: "6M"
-period_1y: "1Y"
+default_period: "1 Year"
+strategies:
+  - LIQUIDITY_SWEEP
+  - BREAKOUT_RETEST
+  - TREND_PULLBACK
+direction_options:
+  - Long only
+  - Short only
+  - Both
+default_direction: "Both"
 
-# Data settings
-use_real_data: true
-start_date_1m: "2024-01-01"
-start_date_3m: "2023-10-01"
-start_date_6m: "2023-07-01"
-start_date_1y: "2023-01-01"
+sl_methods:
+  - ATR
+  - Structure
+  - Setup-specific
+target_modes:
+  - Fixed R
+  - Structure
+  - Hybrid
+trailing_modes:
+  - Breakeven
+  - ATR
+  - Swing
+  - Hybrid
 
-# Experiment settings
-walk_forward: false
-train_ratio: 0.7
-validation_ratio: 0.15
-test_ratio: 0.15
+default_min_ai_score: 65
+entry_order_validity_bars: 3
 
-# Performance settings
+# Fill model and Indian transaction costs. Percentages are entered as
+# human-readable values (0.1% = 0.1) and normalised by the engine.
+fill_model: "conservative"
 include_costs: true
 include_slippage: true
-fill_model: "conservative"  # conservative, standard, optimistic
+slippage_pct: 0.1
+brokerage: 10.0
+exchange_fee: 5.0
+gst: 18.0
+stt: 0.1
+
+# Validation / provenance
+min_candles: 60
+min_trading_days: 1
