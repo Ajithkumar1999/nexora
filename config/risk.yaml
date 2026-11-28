@@ -1,0 +1,26 @@
+# Risk Configuration
+capital: 100000.0  # Initial capital in INR
+risk_per_trade: 0.005  # 0.5% of capital
+daily_loss_limit: 0.01  # 1% of capital
+max_trades_per_day: 3
+max_consecutive_losses: 2
+min_risk_reward: 1.5
+max_position_size: null  # Override if needed
+
+# Tick size for NIFTY
+tick_size: 0.25
+lot_size: 25  # NIFTY lot size
+
+# Fees and slippage
+brokerage_per_order: 10.0  # INR per order
+exchange_fee_per_order: 5.0  # INR per order
+gst_percentage: 0.18  # 18% GST
+stt_percentage: 0.001  # 0.1% STT on sell side
+
+# Trading window
+trading_start: "09:30"
+trading_end: "14:30"
+
+# Daily risk tracking
+reset_daily_metrics_at: "00:00"
+timezone: "Asia/Kolkata"

@@ -1,0 +1,50 @@
+# Strategy Configuration
+timeframe: "5m"
+context_timeframe: "15m"
+higher_timeframe: "1h"
+timezone: "Asia/Kolkata"
+
+# Trading window
+trading_start: "09:30"
+trading_end: "14:30"
+
+# Risk configuration
+risk_per_trade: 0.005  # 0.5% of capital
+max_trades_per_day: 3
+daily_loss_limit: 0.01  # 1% of capital
+max_consecutive_losses: 2
+min_risk_reward: 1.5
+preferred_risk_reward: 2.0
+
+# Setup configuration
+enable_liquidity_sweep: true
+enable_breakout_retest: true
+enable_trend_pullback: true
+
+# Stop-loss configuration
+sl_method: "ATR"  # Structure, ATR, Setup-specific
+atr_multiplier: 1.2
+min_stop_distance: 0.25
+max_stop_distance: 1.2
+buffer_multiplier: 0.10
+
+# Trailing stop configuration
+enable_trailing: true
+trailing_mode: "ATR"  # Breakeven, ATR, Swing, Hybrid
+atr_trailing_multiplier: 1.5
+breakeven_activate_at: 1.0  # R multiple
+breakeven_offset: 0.0  # estimated costs in R
+
+# Target configuration
+target_mode: "hybrid"  # Fixed R, Structure, Hybrid
+target_1r_percent: 50  # Partial exit at 1R percentage
+trailing_activate_at: 1.5  # R multiple for ATR trailing
+
+# Candle configuration
+enable_volume_filter: true
+volume_lookback: 10
+vwap_period: 20
+
+# AI configuration
+ai_enabled: true
+llm_provider: "openai"

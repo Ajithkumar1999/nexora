@@ -1,0 +1,12 @@
+streamlit
+pandas
+numpy
+plotly
+pyyaml
+pytz
+pytest
+pydantic
+python-dotenv
+yfinance
+cryptography>=44
+kiteconnect>=5

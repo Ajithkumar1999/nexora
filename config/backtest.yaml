@@ -1,0 +1,29 @@
+# Backtest Configuration
+default_capital: 100000.0
+default_risk_per_trade: 0.005
+default_daily_loss_limit: 0.01
+default_max_trades_per_day: 3
+
+# Date range presets
+period_1m: "1M"
+period_3m: "3M"
+period_6m: "6M"
+period_1y: "1Y"
+
+# Data settings
+use_real_data: true
+start_date_1m: "2024-01-01"
+start_date_3m: "2023-10-01"
+start_date_6m: "2023-07-01"
+start_date_1y: "2023-01-01"
+
+# Experiment settings
+walk_forward: false
+train_ratio: 0.7
+validation_ratio: 0.15
+test_ratio: 0.15
+
+# Performance settings
+include_costs: true
+include_slippage: true
+fill_model: "conservative"  # conservative, standard, optimistic

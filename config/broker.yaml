@@ -1,0 +1,66 @@
+# Broker connectivity configuration — NO SECRETS HERE.
+# Credentials are entered in the app and stored encrypted outside the project.
+
+default_broker: ZERODHA
+default_account: ""           # Set in the app after saving credentials
+
+instrument:
+  exchange: NSE
+  tradingsymbol: "NIFTY 50"   # Broker instrument master is used to resolve the token
+
+candles:
+  primary_interval: 5m        # mapped to Zerodha "5minute"
+  context_interval: 15m       # mapped to "15minute"
+  higher_interval: 60m        # mapped to "60minute"
+  max_bars_per_request: 200
+  cache_minutes: 1
+
+connection:
+  require_token_expiry_check: true
+  test_market_data: true
+  test_funds_and_positions: true
+  token_expiry_hour_ist: 5
+  token_expiry_minute_ist: 45
+
+paper:
+  fill_mode: conservative
+  slippage_pct: 0.0005
+  brokerage: 20.0
+  exchange_fee: 5.0
+  gst: 0.18
+  stt: 0.001
+  trailing_mode: hybrid
+  initial_capital: 100000.0
+
+live:
+  enabled_by_default: false   # env NEXORA_LIVE_TRADING_ENABLED=1 also required
+  require_explicit_activation: true
+  require_confirmation_first_order: true
+  max_open_positions: 1
+  max_slippage_pct: 0.002
+  lot_size: 75
+  eligible_symbols:
+    - "NIFTY 50"
+    - "NIFTY"
+  product: MIS
+  market_session_ist:
+    open: "09:15"
+    close: "15:30"
+  strategy_window_ist:
+    open: "09:30"
+    close: "14:30"
+
+supported_brokers:
+  ZERODHA:
+    adapter: broker.zerodha.adapter.ZerodhaAdapter
+    status: available
+    auth: oauth_redirect
+  ANGEL_ONE:
+    adapter: null
+    status: planned
+  UPSTOX:
+    adapter: null
+    status: planned
+  DHAN:
+    adapter: null
+    status: planned

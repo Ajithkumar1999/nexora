@@ -1,0 +1,26 @@
+# Secrets and credentials — never commit
+.env
+.streamlit/secrets.toml
+*.key
+*.pem
+*.enc
+.nexora/
+.vault/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+env/
+
+# Reports / generated data
+data/raw/*.csv
+data/processed/*.csv
+*.log
+pytest_output*.txt
+pytest_final.txt
+pytest_runtime.txt
