@@ -778,7 +778,7 @@ def _render_config_summary(record: Dict[str, Any], result: Dict[str, Any]) -> No
             f"{_number(config.get('min_risk_reward', 0.0))} / "
             f"{_number(config.get('min_setup_score', 0.0), 0)}"),
         'Slippage': f"{float(config.get('slippage_pct', 0.0)) * 100:.3f}%",
-        'Est. capital risk / trade': _money(capital * risk_per_trade),
+        'Configured risk budget / trade': _money(capital * risk_per_trade),
         'Data source': config.get('data_source', 'unknown'),
         'Data version': config.get('data_version') or '—',
         'Completed': record.get('run_timestamp', '—'),
